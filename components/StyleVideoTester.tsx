@@ -113,9 +113,25 @@ export default function StyleVideoTester() {
   const activeIframeKeyRef = useRef<string | null>(null);
   const checkResolverRef = useRef<((res: FrameCheckResult) => void) | null>(null);
   const recordResolverRef = useRef<{
+    runId: string;
+    iframeKey: string;
     resolve: (res: VideoRecordResult) => void;
     reject: (err: Error) => void;
-    runId: string;
+    onStarted: (meta: {
+      mimeType?: string;
+      captureMode?: string;
+      contextType?: string;
+    }) => void;
+    onProgress: (meta: {
+      pct: number;
+      currentTime: number;
+      dur: number;
+      framesDrawn: number;
+      fps: number;
+      mimeType?: string;
+      captureMode?: string;
+    }) => void;
+    clearTimers: () => void;
   } | null>(null);
 
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -242,10 +258,26 @@ export default function StyleVideoTester() {
     }
   }, []);
 
-  // Cleanup blob URLs on unmount
+  // Cleanup blob URLs and any active recording timers/streams on unmount
   useEffect(() => {
     const urls = blobUrlsRef.current;
+    const iframeElRef = iframeRef;
     return () => {
+      if (recordResolverRef.current) {
+        recordResolverRef.current.clearTimers();
+        recordResolverRef.current = null;
+      }
+      const win = iframeElRef.current?.contentWindow;
+      if (win && activeIframeKeyRef.current) {
+        try {
+          win.postMessage(
+            { __svt_cmd: true, runId: activeIframeKeyRef.current, command: 'STOP' },
+            '*'
+          );
+        } catch {
+          // ignore cleanup errors
+        }
+      }
       for (const u of urls) {
         URL.revokeObjectURL(u);
       }
@@ -313,16 +345,43 @@ export default function StyleVideoTester() {
         return;
       }
 
-      if (data.type === 'RECORD_PROGRESS' && recordResolverRef.current) {
-        const { runId } = recordResolverRef.current;
+      if (data.type === 'RECORD_STARTED' && recordResolverRef.current) {
+        const rec = recordResolverRef.current;
+        if (rec.iframeKey !== data.runId) return;
         const p = data.payload ?? {};
-        updateRun(runId, (run) => ({
+        rec.onStarted({
+          mimeType: typeof p.mimeType === 'string' ? p.mimeType : undefined,
+          captureMode: typeof p.captureMode === 'string' ? p.captureMode : undefined,
+          contextType: typeof p.contextType === 'string' ? p.contextType : undefined,
+        });
+        return;
+      }
+
+      if (data.type === 'RECORD_PROGRESS' && recordResolverRef.current) {
+        const rec = recordResolverRef.current;
+        if (rec.iframeKey !== data.runId) return;
+        const p = data.payload ?? {};
+        const pct = Number(p.pct) || 0;
+        const currentTime = Number(p.currentTime) || 0;
+        const dur = Number(p.dur) || 0;
+        const framesDrawn = Number(p.framesDrawn) || 0;
+        const fps = Number(p.fps) || 0;
+        rec.onProgress({
+          pct,
+          currentTime,
+          dur,
+          framesDrawn,
+          fps,
+          mimeType: typeof p.mimeType === 'string' ? p.mimeType : undefined,
+          captureMode: typeof p.captureMode === 'string' ? p.captureMode : undefined,
+        });
+        updateRun(rec.runId, (run) => ({
           ...run,
           recordProgress: {
-            pct: Number(p.pct) || 0,
-            currentTime: Number(p.currentTime) || 0,
-            dur: Number(p.dur) || 0,
-            fps: Number(p.fps) || 0,
+            pct,
+            currentTime,
+            dur,
+            fps,
           },
         }));
         return;
@@ -330,15 +389,26 @@ export default function StyleVideoTester() {
 
       if (data.type === 'RECORD_DONE' && recordResolverRef.current) {
         const rec = recordResolverRef.current;
+        if (rec.iframeKey !== data.runId) return;
         recordResolverRef.current = null;
+        rec.clearTimers();
         const p = data.payload ?? {};
-        const blob = p.blob instanceof Blob ? p.blob : null;
+        const fallbackMime =
+          typeof p.mimeType === 'string' && p.mimeType ? p.mimeType : 'video/webm';
+        const blob =
+          p.blob instanceof Blob
+            ? p.blob
+            : p.buffer instanceof ArrayBuffer
+              ? new Blob([p.buffer], { type: fallbackMime })
+              : null;
         if (!blob || blob.size === 0) {
-          rec.reject(new Error('Recorded video blob was empty or missing.'));
+          rec.reject(new Error('Recorded video blob was empty or missing (0 bytes).'));
           return;
         }
         const mimeType =
-          typeof p.mimeType === 'string' ? p.mimeType : blob.type || 'video/webm';
+          typeof p.mimeType === 'string' && p.mimeType
+            ? p.mimeType
+            : blob.type || 'video/webm';
         const blobUrl = URL.createObjectURL(blob);
         blobUrlsRef.current.push(blobUrl);
         rec.resolve({
@@ -356,7 +426,9 @@ export default function StyleVideoTester() {
 
       if (data.type === 'RECORD_ERROR' && recordResolverRef.current) {
         const rec = recordResolverRef.current;
+        if (rec.iframeKey !== data.runId) return;
         recordResolverRef.current = null;
+        rec.clearTimers();
         const msg =
           typeof data.payload?.error === 'string'
             ? data.payload.error
@@ -464,29 +536,183 @@ export default function StyleVideoTester() {
           return;
         }
 
-        const timeoutMs = Math.max(25000, (expectedDurSec + 20) * 1000);
-        const timer = window.setTimeout(() => {
-          if (recordResolverRef.current) {
+        let settled = false;
+        let started = false;
+        let lastPct = 0;
+        let lastTime = 0;
+        let framesDrawn = 0;
+        let lastFps = 0;
+        let mimeType = 'unknown';
+        let captureMode = 'unknown';
+        let contextType = 'unknown';
+        let sawBackground = typeof document !== 'undefined' ? document.hidden : false;
+
+        let startupTimer = 0;
+        let stallTimer = 0;
+        let hardCapTimer = 0;
+
+        const STARTUP_TIMEOUT_MS = 15_000;
+        const STALL_TIMEOUT_MS = 20_000;
+        const FINALIZE_GRACE_MS = 18_000;
+        // Adaptive upper safety cap: enough headroom for slow mobile devices without hanging forever
+        const hardCapMs = Math.min(
+          180_000,
+          Math.max(45_000, Math.round(expectedDurSec * 3 * 1000 + 30_000))
+        );
+
+        const onVisibilityChange = () => {
+          if (typeof document !== 'undefined' && document.hidden) {
+            sawBackground = true;
+          }
+        };
+        if (typeof document !== 'undefined') {
+          document.addEventListener('visibilitychange', onVisibilityChange);
+        }
+
+        const clearTimers = () => {
+          if (startupTimer) {
+            window.clearTimeout(startupTimer);
+            startupTimer = 0;
+          }
+          if (stallTimer) {
+            window.clearTimeout(stallTimer);
+            stallTimer = 0;
+          }
+          if (hardCapTimer) {
+            window.clearTimeout(hardCapTimer);
+            hardCapTimer = 0;
+          }
+          if (typeof document !== 'undefined') {
+            document.removeEventListener('visibilitychange', onVisibilityChange);
+          }
+        };
+
+        const sendStopSafe = () => {
+          try {
+            iframeRef.current?.contentWindow?.postMessage(
+              { __svt_cmd: true, runId: iframeKey, command: 'STOP' },
+              '*'
+            );
+          } catch {
+            // ignore
+          }
+        };
+
+        const buildDiagSuffix = () => {
+          const parts = [
+            `progress=${lastPct}%`,
+            `t=${lastTime.toFixed(1)}/${expectedDurSec.toFixed(1)}s`,
+            `frames=${framesDrawn}`,
+            `fps=${lastFps.toFixed(1)}`,
+            `mime=${mimeType}`,
+            `mode=${captureMode}`,
+            `ctx=${contextType}`,
+          ];
+          if (sawBackground) parts.push('tabBackgrounded=true');
+          return ` [${parts.join(', ')}]`;
+        };
+
+        const failWithTimeout = (reason: string) => {
+          if (settled) return;
+          settled = true;
+          if (recordResolverRef.current?.iframeKey === iframeKey) {
             recordResolverRef.current = null;
-            reject(
-              new Error(`Recording timed out after ${Math.round(timeoutMs / 1000)}s.`)
+          }
+          clearTimers();
+          sendStopSafe();
+          reject(new Error(`${reason}${buildDiagSuffix()}`));
+        };
+
+        const resetStallTimer = (delayMs: number) => {
+          if (settled) return;
+          if (stallTimer) {
+            window.clearTimeout(stallTimer);
+          }
+          stallTimer = window.setTimeout(() => {
+            if (!started) {
+              failWithTimeout('Recording did not start inside the sandboxed iframe.');
+            } else if (lastPct >= 100) {
+              failWithTimeout(
+                `Recording reached 100% but final video encoding stalled for ${Math.round(delayMs / 1000)}s.`
+              );
+            } else {
+              failWithTimeout(
+                `Recording stalled with no progress for ${Math.round(delayMs / 1000)}s.`
+              );
+            }
+          }, delayMs);
+        };
+
+        startupTimer = window.setTimeout(() => {
+          if (!started) {
+            failWithTimeout(
+              'Iframe communication failed: recording did not acknowledge start within 15s.'
             );
           }
-        }, timeoutMs);
+        }, STARTUP_TIMEOUT_MS);
+
+        hardCapTimer = window.setTimeout(() => {
+          failWithTimeout(
+            `Recording exceeded maximum safety timeout (${Math.round(hardCapMs / 1000)}s).`
+          );
+        }, hardCapMs);
 
         recordResolverRef.current = {
           runId,
+          iframeKey,
+          clearTimers,
+          onStarted: (meta) => {
+            if (settled) return;
+            started = true;
+            if (startupTimer) {
+              window.clearTimeout(startupTimer);
+              startupTimer = 0;
+            }
+            if (meta.mimeType) mimeType = meta.mimeType;
+            if (meta.captureMode) captureMode = meta.captureMode;
+            if (meta.contextType) contextType = meta.contextType;
+            resetStallTimer(STALL_TIMEOUT_MS);
+          },
+          onProgress: (meta) => {
+            if (settled) return;
+            if (!started) {
+              started = true;
+              if (startupTimer) {
+                window.clearTimeout(startupTimer);
+                startupTimer = 0;
+              }
+            }
+            lastPct = meta.pct;
+            lastTime = meta.currentTime;
+            framesDrawn = meta.framesDrawn;
+            lastFps = meta.fps;
+            if (meta.mimeType) mimeType = meta.mimeType;
+            if (meta.captureMode) captureMode = meta.captureMode;
+            resetStallTimer(meta.pct >= 100 ? FINALIZE_GRACE_MS : STALL_TIMEOUT_MS);
+          },
           resolve: (res) => {
-            window.clearTimeout(timer);
+            if (settled) return;
+            settled = true;
+            clearTimers();
             resolve(res);
           },
           reject: (err) => {
-            window.clearTimeout(timer);
+            if (settled) return;
+            settled = true;
+            clearTimers();
             reject(err);
           },
         };
 
-        win.postMessage({ __svt_cmd: true, runId: iframeKey, command: 'RECORD' }, '*');
+        try {
+          win.postMessage({ __svt_cmd: true, runId: iframeKey, command: 'RECORD' }, '*');
+        } catch (err) {
+          failWithTimeout(
+            `Failed to send RECORD command to sandboxed iframe: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        }
       });
     },
     []
@@ -860,10 +1086,23 @@ export default function StyleVideoTester() {
         error: msg,
       }));
     } finally {
+      if (recordResolverRef.current) {
+        recordResolverRef.current.clearTimers();
+        recordResolverRef.current = null;
+      }
+      if (iframeRef.current?.contentWindow && activeIframeKeyRef.current) {
+        try {
+          iframeRef.current.contentWindow.postMessage(
+            { __svt_cmd: true, runId: activeIframeKeyRef.current, command: 'STOP' },
+            '*'
+          );
+        } catch {
+          // ignore
+        }
+      }
       setIsGenerating(false);
       activeIframeKeyRef.current = null;
       checkResolverRef.current = null;
-      recordResolverRef.current = null;
       setSandbox(null);
     }
   };
@@ -885,8 +1124,8 @@ export default function StyleVideoTester() {
   };
 
   return (
-    <div className="flex h-dvh w-full overflow-hidden bg-[#0B0C0E] text-[#F2F3F5]">
-      {/* Hidden offscreen sandboxed iframe (allow-scripts ONLY, never allow-same-origin) */}
+    <div className="relative h-dvh w-full overflow-hidden bg-[#0B0C0E] text-[#F2F3F5]">
+      {/* Actively composited sandboxed iframe tucked behind the opaque app shell so mobile browsers do not throttle rAF or cull canvas rendering (allow-scripts ONLY, never allow-same-origin) */}
       {sandbox && (
         <iframe
           ref={iframeRef}
@@ -896,19 +1135,25 @@ export default function StyleVideoTester() {
           srcDoc={sandbox.srcDoc}
           width={CANVAS_WIDTH}
           height={CANVAS_HEIGHT}
+          aria-hidden="true"
+          tabIndex={-1}
           style={{
             position: 'fixed',
-            left: '-9999px',
+            left: 0,
             top: 0,
             width: `${CANVAS_WIDTH}px`,
             height: `${CANVAS_HEIGHT}px`,
             border: 0,
-            opacity: 0,
+            opacity: 1,
             pointerEvents: 'none',
+            zIndex: 0,
+            contain: 'strict',
           }}
         />
       )}
 
+      {/* Main opaque app shell layered above the sandbox iframe */}
+      <div className="relative z-10 flex h-full w-full overflow-hidden bg-[#0B0C0E]">
       {/* Main chat column */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Header (single compact row, <= 52px) */}
@@ -1156,6 +1401,7 @@ export default function StyleVideoTester() {
         error={stylesError}
         onRetry={() => void loadStyles(true).catch(() => {})}
       />
+      </div>
     </div>
   );
 }

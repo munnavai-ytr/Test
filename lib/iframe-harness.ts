@@ -149,12 +149,83 @@ export function buildSandboxedSrcDoc(
   var recordingActive = false;
   var stopRequested = false;
   var activeRecorder = null;
+  var activeStream = null;
   var activeRaf = 0;
+  var nextTickTimer = 0;
+  var stopFlushTimer = 0;
+  var onstopWatchdogTimer = 0;
+  var contextLostHandler = null;
+  var contextLostCanvas = null;
 
-  function post(type, payload) {
+  function post(type, payload, transfer) {
+    var msg = { __svt: true, runId: RUN_ID, type: type, payload: payload };
     try {
-      window.parent.postMessage({ __svt: true, runId: RUN_ID, type: type, payload: payload }, '*');
-    } catch (e) {}
+      if (transfer && transfer.length > 0) {
+        window.parent.postMessage(msg, '*', transfer);
+      } else {
+        window.parent.postMessage(msg, '*');
+      }
+      return true;
+    } catch (e) {
+      if (type !== 'RECORD_ERROR') {
+        try {
+          window.parent.postMessage({
+            __svt: true,
+            runId: RUN_ID,
+            type: 'RECORD_ERROR',
+            payload: {
+              error: 'Iframe communication failed while posting ' + type + ': ' + (e && e.message ? e.message : String(e))
+            }
+          }, '*');
+        } catch (_) {}
+      }
+      return false;
+    }
+  }
+
+  function clearScheduledTick() {
+    if (activeRaf) {
+      cancelAnimationFrame(activeRaf);
+      activeRaf = 0;
+    }
+    if (nextTickTimer) {
+      clearTimeout(nextTickTimer);
+      nextTickTimer = 0;
+    }
+  }
+
+  function clearStopTimers() {
+    if (stopFlushTimer) {
+      clearTimeout(stopFlushTimer);
+      stopFlushTimer = 0;
+    }
+    if (onstopWatchdogTimer) {
+      clearTimeout(onstopWatchdogTimer);
+      onstopWatchdogTimer = 0;
+    }
+  }
+
+  function cleanupMediaResources() {
+    clearScheduledTick();
+    clearStopTimers();
+    if (contextLostCanvas && contextLostHandler) {
+      try {
+        contextLostCanvas.removeEventListener('webglcontextlost', contextLostHandler);
+      } catch (_) {}
+    }
+    contextLostCanvas = null;
+    contextLostHandler = null;
+    if (activeStream) {
+      try {
+        var tracks = activeStream.getTracks ? activeStream.getTracks() : [];
+        for (var i = 0; i < tracks.length; i++) {
+          try { tracks[i].stop(); } catch (_) {}
+        }
+      } catch (_) {}
+      activeStream = null;
+    }
+    activeRecorder = null;
+    recordingActive = false;
   }
 
   function detectContextType(canvas) {
@@ -407,6 +478,65 @@ export function buildSandboxedSrcDoc(
     recordingActive = true;
     stopRequested = false;
 
+    var finalized = false;
+    var stoppingStarted = false;
+    var framesDrawn = 0;
+    var lastFrameT = 0;
+    var chosenMime = '';
+    var captureMode = 'auto-30';
+    var dur = 0;
+    var wallStart = 0;
+
+    function failRecording(message) {
+      if (finalized) return;
+      finalized = true;
+      var recorderState = activeRecorder ? activeRecorder.state : 'none';
+      cleanupMediaResources();
+      var diag = message;
+      if (framesDrawn > 0 || chosenMime) {
+        diag += ' [frames=' + framesDrawn + ', t=' + lastFrameT.toFixed(1) + '/' + dur.toFixed(1) + 's, mime=' + (chosenMime || 'default') + ', mode=' + captureMode + ', state=' + recorderState + ']';
+      }
+      post('RECORD_ERROR', { error: diag });
+    }
+
+    function deliverDone(blob, finalMime, wallTimeMs, recordingFps) {
+      var meta = {
+        mimeType: finalMime,
+        sizeBytes: blob.size,
+        durationSec: dur,
+        framesDrawn: framesDrawn,
+        recordingFps: recordingFps,
+        wallTimeMs: wallTimeMs
+      };
+      // Attempt direct Blob postMessage first; fall back to transferable ArrayBuffer if blocked/unsupported
+      var directOk = false;
+      try {
+        window.parent.postMessage(
+          { __svt: true, runId: RUN_ID, type: 'RECORD_DONE', payload: Object.assign({ blob: blob }, meta) },
+          '*'
+        );
+        directOk = true;
+      } catch (_) {
+        directOk = false;
+      }
+      if (directOk) return;
+
+      if (typeof blob.arrayBuffer === 'function') {
+        blob.arrayBuffer().then(function(buf) {
+          var transferred = post('RECORD_DONE', Object.assign({ buffer: buf }, meta), [buf]);
+          if (!transferred) {
+            post('RECORD_ERROR', { error: 'Failed to transfer recorded video buffer to parent window.' });
+          }
+        }).catch(function(err) {
+          post('RECORD_ERROR', {
+            error: 'Failed to read recorded video Blob for transfer: ' + (err && err.message ? err.message : String(err))
+          });
+        });
+      } else {
+        post('RECORD_ERROR', { error: 'Browser could not transfer the recorded video Blob across the sandbox boundary.' });
+      }
+    }
+
     try {
       var canvas = document.querySelector('canvas');
       if (!canvas) throw new Error('No <canvas> element found for recording.');
@@ -420,29 +550,73 @@ export function buildSandboxedSrcDoc(
         throw new Error('window.render is not a function.');
       }
 
-      var dur = Number(window.DUR);
+      dur = Number(window.DUR);
       if (!isFinite(dur) || dur <= 0) {
         throw new Error('Invalid window.DUR for recording: ' + String(window.DUR));
       }
 
-      var mimeType = pickMimeType();
-      var stream = canvas.captureStream(30);
+      var contextType = detectContextType(canvas);
+      chosenMime = pickMimeType();
+
+      // Detect WebGL context loss during recording
+      if (contextType === 'webgl' || contextType === 'webgl2') {
+        contextLostCanvas = canvas;
+        contextLostHandler = function(ev) {
+          if (ev && ev.preventDefault) ev.preventDefault();
+          stopRequested = true;
+          failRecording('WebGL context was lost during recording.');
+        };
+        canvas.addEventListener('webglcontextlost', contextLostHandler, false);
+      }
+
+      // Prefer manual frame pushing (captureStream(0) + requestFrame) when available
+      // to avoid wasting mobile CPU/encoder bandwidth on duplicate frames.
+      var stream = null;
+      var videoTrack = null;
+      try {
+        stream = canvas.captureStream(0);
+        var vTracks = stream.getVideoTracks ? stream.getVideoTracks() : [];
+        if (vTracks[0] && typeof vTracks[0].requestFrame === 'function') {
+          videoTrack = vTracks[0];
+          captureMode = 'manual-requestFrame';
+        } else {
+          for (var tIdx = 0; tIdx < vTracks.length; tIdx++) {
+            try { vTracks[tIdx].stop(); } catch (_) {}
+          }
+          stream = null;
+        }
+      } catch (_) {
+        stream = null;
+        videoTrack = null;
+      }
+
+      if (!stream) {
+        stream = canvas.captureStream(30);
+        captureMode = 'auto-30';
+      }
+      activeStream = stream;
+
       var opts = { videoBitsPerSecond: 4500000 };
-      if (mimeType) opts.mimeType = mimeType;
+      if (chosenMime) opts.mimeType = chosenMime;
 
       var recorder;
       try {
         recorder = new MediaRecorder(stream, opts);
       } catch (_) {
-        recorder = new MediaRecorder(stream);
+        try {
+          recorder = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+        } catch (__) {
+          recorder = new MediaRecorder(stream);
+        }
       }
       activeRecorder = recorder;
+      if (recorder.mimeType) chosenMime = recorder.mimeType;
 
       var chunks = [];
-      var wallStart = performance.now();
-      var framesDrawn = 0;
       var lastProgressAt = 0;
-      var finished = false;
+      var lastFrameDrawnAt = 0;
+      var tickInFlight = false;
+      var MIN_FRAME_MS = 32; // Cap render cadence to ~30fps for mobile thermal/encoder stability
 
       recorder.ondataavailable = function(ev) {
         if (ev.data && ev.data.size > 0) {
@@ -451,107 +625,184 @@ export function buildSandboxedSrcDoc(
       };
 
       recorder.onerror = function(ev) {
-        if (finished) return;
-        finished = true;
-        recordingActive = false;
-        var msg = (ev && ev.error && ev.error.message) ? ev.error.message : 'MediaRecorder error.';
-        post('RECORD_ERROR', { error: msg });
+        var msg = (ev && ev.error && ev.error.message) ? ev.error.message : 'MediaRecorder encountered an encoding error.';
+        failRecording(msg);
       };
 
       recorder.onstop = function() {
-        if (finished) return;
-        finished = true;
-        recordingActive = false;
-        activeRecorder = null;
-        try {
-          var tracks = stream.getTracks ? stream.getTracks() : [];
-          for (var i = 0; i < tracks.length; i++) tracks[i].stop();
-        } catch (_) {}
+        if (finalized) return;
+        finalized = true;
+        var finalMime = recorder.mimeType || chosenMime || 'video/webm';
+        var totalWallMs = Math.max(1, Math.round(performance.now() - (wallStart || performance.now())));
+        cleanupMediaResources();
 
         if (stopRequested) return;
 
-        var wallTimeMs = Math.max(1, Math.round(performance.now() - wallStart));
-        var finalMime = recorder.mimeType || mimeType || 'video/webm';
         var blob = new Blob(chunks, { type: finalMime });
         if (!blob || blob.size === 0) {
-          post('RECORD_ERROR', { error: 'MediaRecorder produced an empty video file (0 bytes).' });
+          post('RECORD_ERROR', {
+            error: 'MediaRecorder produced an empty video file (0 bytes). [mime=' + finalMime + ', mode=' + captureMode + ', frames=' + framesDrawn + ']'
+          });
           return;
         }
-        var recordingFps = Math.round((framesDrawn / (wallTimeMs / 1000)) * 10) / 10;
-        post('RECORD_DONE', {
-          blob: blob,
-          mimeType: finalMime,
-          sizeBytes: blob.size,
-          durationSec: dur,
-          framesDrawn: framesDrawn,
-          recordingFps: recordingFps,
-          wallTimeMs: wallTimeMs
-        });
+        var recordingFps = Math.round((framesDrawn / (totalWallMs / 1000)) * 10) / 10;
+        deliverDone(blob, finalMime, totalWallMs, recordingFps);
       };
+
+      function requestStopSafely() {
+        if (stoppingStarted || finalized) return;
+        stoppingStarted = true;
+        clearScheduledTick();
+
+        if (recorder.state === 'recording' && typeof recorder.requestData === 'function') {
+          try { recorder.requestData(); } catch (_) {}
+        }
+
+        stopFlushTimer = setTimeout(function() {
+          stopFlushTimer = 0;
+          if (finalized) return;
+          if (recorder.state === 'inactive') {
+            return;
+          }
+          try {
+            recorder.stop();
+          } catch (stopErr) {
+            failRecording('MediaRecorder.stop() failed: ' + (stopErr && stopErr.message ? stopErr.message : String(stopErr)));
+            return;
+          }
+          // Safeguard if browser encoder hangs and never fires onstop
+          onstopWatchdogTimer = setTimeout(function() {
+            onstopWatchdogTimer = 0;
+            if (!finalized) {
+              failRecording('MediaRecorder did not finish (onstop event timed out after 6s).');
+            }
+          }, 6000);
+        }, 160);
+      }
+
+      function scheduleNextTick(delayMs) {
+        if (stopRequested || finalized || stoppingStarted) return;
+        clearScheduledTick();
+        var fired = false;
+        var fire = function() {
+          if (fired || stopRequested || finalized || stoppingStarted) return;
+          fired = true;
+          clearScheduledTick();
+          step();
+        };
+        var fallbackMs = Math.max(24, (delayMs || 16) + 90);
+        nextTickTimer = setTimeout(fire, fallbackMs);
+        activeRaf = requestAnimationFrame(fire);
+      }
+
+      function pushFrame() {
+        if (videoTrack && typeof videoTrack.requestFrame === 'function') {
+          try { videoTrack.requestFrame(); } catch (_) {}
+        }
+      }
 
       // Draw initial frame before starting recorder
       window.render(0);
       framesDrawn = 1;
-      recorder.start(250);
+      lastFrameT = 0;
 
-      function step() {
-        if (stopRequested || finished) return;
-        var elapsedSec = (performance.now() - wallStart) / 1000;
-        var t = Math.min(dur, elapsedSec);
-
-        try {
-          window.render(t);
-          framesDrawn++;
-        } catch (err) {
-          stopRequested = true;
-          try { recorder.stop(); } catch (_) {}
-          post('RECORD_ERROR', {
-            error: 'render(' + t.toFixed(2) + ') failed during recording: ' + (err && err.message ? err.message : String(err))
-          });
-          return;
-        }
-
-        var now = performance.now();
-        if (now - lastProgressAt >= 250 || elapsedSec >= dur) {
-          lastProgressAt = now;
-          var wallSec = Math.max(0.05, (now - wallStart) / 1000);
-          post('RECORD_PROGRESS', {
-            pct: Math.min(100, Math.round((t / dur) * 100)),
-            currentTime: Math.round(t * 10) / 10,
-            dur: dur,
-            framesDrawn: framesDrawn,
-            fps: Math.round((framesDrawn / wallSec) * 10) / 10
-          });
-        }
-
-        if (elapsedSec >= dur) {
-          setTimeout(function() {
-            if (recorder.state !== 'inactive') {
-              try { recorder.stop(); } catch (_) {}
-            }
-          }, 120);
-          return;
-        }
-
-        activeRaf = requestAnimationFrame(step);
+      // Start recorder (1000ms timeslice lowers mobile chunk/mux overhead)
+      try {
+        recorder.start(1000);
+      } catch (_) {
+        recorder.start();
       }
 
-      activeRaf = requestAnimationFrame(step);
-    } catch (err) {
-      recordingActive = false;
-      post('RECORD_ERROR', {
-        error: err && err.message ? err.message : String(err)
+      wallStart = performance.now();
+      lastFrameDrawnAt = wallStart;
+      pushFrame();
+
+      post('RECORD_STARTED', {
+        mimeType: recorder.mimeType || chosenMime || 'video/webm',
+        captureMode: captureMode,
+        contextType: contextType,
+        dur: dur,
+        targetFps: 30
       });
+
+      function step() {
+        if (stopRequested || finalized || stoppingStarted || tickInFlight) return;
+        tickInFlight = true;
+
+        try {
+          var now = performance.now();
+          var elapsedSec = (now - wallStart) / 1000;
+          var t = Math.min(dur, elapsedSec);
+
+          // Avoid over-rendering on 90Hz/120Hz mobile displays
+          if (elapsedSec < dur && (now - lastFrameDrawnAt) < MIN_FRAME_MS) {
+            tickInFlight = false;
+            scheduleNextTick(MIN_FRAME_MS - (now - lastFrameDrawnAt));
+            return;
+          }
+
+          window.render(t);
+          framesDrawn++;
+          lastFrameT = t;
+          lastFrameDrawnAt = performance.now();
+          pushFrame();
+
+          var afterNow = lastFrameDrawnAt;
+          if (afterNow - lastProgressAt >= 250 || elapsedSec >= dur) {
+            lastProgressAt = afterNow;
+            var wallSec = Math.max(0.05, (afterNow - wallStart) / 1000);
+            post('RECORD_PROGRESS', {
+              pct: Math.min(100, Math.round((t / dur) * 100)),
+              currentTime: Math.round(t * 10) / 10,
+              dur: dur,
+              framesDrawn: framesDrawn,
+              fps: Math.round((framesDrawn / wallSec) * 10) / 10,
+              captureMode: captureMode,
+              mimeType: recorder.mimeType || chosenMime || 'video/webm'
+            });
+          }
+
+          tickInFlight = false;
+
+          if (elapsedSec >= dur) {
+            requestStopSafely();
+            return;
+          }
+
+          scheduleNextTick(16);
+        } catch (err) {
+          tickInFlight = false;
+          stopRequested = true;
+          try {
+            if (recorder.state !== 'inactive') recorder.stop();
+          } catch (_) {}
+          failRecording(
+            'render(' + lastFrameT.toFixed(2) + ') failed during recording: ' +
+            (err && err.message ? err.message : String(err))
+          );
+        }
+      }
+
+      scheduleNextTick(16);
+    } catch (err) {
+      failRecording(err && err.message ? err.message : String(err));
     }
   }
 
   function stopAll() {
     stopRequested = true;
-    if (activeRaf) cancelAnimationFrame(activeRaf);
-    if (activeRecorder && activeRecorder.state !== 'inactive') {
-      try { activeRecorder.stop(); } catch (_) {}
+    var recorder = activeRecorder;
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch (_) {
+        cleanupMediaResources();
+      }
+      // Guarantee cleanup even if onstop never fires after manual stop
+      setTimeout(cleanupMediaResources, 500);
+    } else {
+      cleanupMediaResources();
     }
-    recordingActive = false;
   }
 
   window.addEventListener('message', function(e) {
