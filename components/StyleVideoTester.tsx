@@ -5,24 +5,29 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowUp,
   Code2,
+  Cpu,
+  KeyRound,
   SlidersHorizontal,
   X,
 } from 'lucide-react';
 import {
   CANVAS_HEIGHT,
   CANVAS_WIDTH,
-  GEMINI_MODEL_ID,
   LEMO_LICENSE_URL,
   LEMO_REPO_URL,
   MAX_RETRIES,
+  STORAGE_API_KEY,
+  STORAGE_MODEL_ID,
 } from '@/lib/constants';
+import { generateCanvasCodeClient } from '@/lib/code-client';
 import { formatBytes, formatVideoFormat } from '@/lib/format';
+import { listAllGeminiModels, maskApiKey } from '@/lib/gemini-client';
 import { buildSandboxedSrcDoc, detectStaticIssues } from '@/lib/iframe-harness';
+import { generateShotPlanClient } from '@/lib/plan-client';
 import type {
   ChatRunItem,
-  CodeApiResponse,
   FrameCheckResult,
-  PlanApiResponse,
+  GeminiModelEntry,
   StepKey,
   StepRecord,
   StyleCategoryGroup,
@@ -31,7 +36,9 @@ import type {
   StylesListResponse,
   VideoRecordResult,
 } from '@/lib/types';
+import ApiKeySheet from './ApiKeySheet';
 import DevPanel from './DevPanel';
+import ModelSheetModal from './ModelSheetModal';
 import RunMessageCard from './RunMessageCard';
 import StyleSheetModal from './StyleSheetModal';
 
@@ -65,7 +72,9 @@ function summarizeCheckFailure(result: FrameCheckResult): string {
       );
     }
   }
-  lines.push(`Canvas: ${result.canvasWidth}x${result.canvasHeight} (${result.contextType}), DUR=${result.dur}, READY=${result.readyReached}, maxDiff=${result.maxDiff}`);
+  lines.push(
+    `Canvas: ${result.canvasWidth}x${result.canvasHeight} (${result.contextType}), DUR=${result.dur}, READY=${result.readyReached}, maxDiff=${result.maxDiff}`
+  );
   return lines.join('\n');
 }
 
@@ -78,7 +87,16 @@ export default function StyleVideoTester() {
   const [script, setScript] = useState('');
   const [selectedStyle, setSelectedStyle] = useState<StyleEntry | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [modelSheetOpen, setModelSheetOpen] = useState(false);
+  const [apiKeySheetOpen, setApiKeySheetOpen] = useState(false);
   const [devOpen, setDevOpen] = useState(false);
+
+  // BYOK state (stored exclusively in browser localStorage)
+  const [apiKey, setApiKey] = useState('');
+  const [models, setModels] = useState<GeminiModelEntry[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const [selectedModelId, setSelectedModelId] = useState('');
 
   const [categories, setCategories] = useState<StyleCategoryGroup[]>([]);
   const [totalStyles, setTotalStyles] = useState(0);
@@ -104,6 +122,126 @@ export default function StyleVideoTester() {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const blobUrlsRef = useRef<string[]>([]);
 
+  const fetchModelsForKey = useCallback(async (key: string) => {
+    const trimmed = key.trim();
+    if (!trimmed) {
+      setModels([]);
+      setModelsError(null);
+      setSelectedModelId('');
+      return;
+    }
+
+    setModelsLoading(true);
+    setModelsError(null);
+
+    try {
+      const list = await listAllGeminiModels(trimmed);
+      setModels(list);
+
+      let storedModel = '';
+      try {
+        storedModel = window.localStorage.getItem(STORAGE_MODEL_ID) ?? '';
+      } catch {
+        storedModel = '';
+      }
+
+      setSelectedModelId((prev) => {
+        const candidate = prev || storedModel;
+        if (candidate && list.some((m) => m.id === candidate)) {
+          return candidate;
+        }
+        try {
+          window.localStorage.removeItem(STORAGE_MODEL_ID);
+        } catch {
+          // ignore
+        }
+        return '';
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? maskApiKey(err.message, trimmed)
+          : 'Failed to load models. Check the API Key button.';
+      setModels([]);
+      setModelsError(msg);
+      setSelectedModelId('');
+    } finally {
+      setModelsLoading(false);
+    }
+  }, []);
+
+  // Hydrate API key & selected model from localStorage on mount
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      let savedKey = '';
+      let savedModel = '';
+      try {
+        savedKey = window.localStorage.getItem(STORAGE_API_KEY) ?? '';
+        savedModel = window.localStorage.getItem(STORAGE_MODEL_ID) ?? '';
+      } catch {
+        savedKey = '';
+        savedModel = '';
+      }
+
+      if (savedModel) {
+        setSelectedModelId(savedModel);
+      }
+      if (savedKey.trim()) {
+        const clean = savedKey.trim();
+        setApiKey(clean);
+        void fetchModelsForKey(clean);
+      }
+    }, 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [fetchModelsForKey]);
+
+  const handleSaveApiKey = useCallback(
+    (newKey: string) => {
+      const trimmed = newKey.trim();
+      try {
+        window.localStorage.setItem(STORAGE_API_KEY, trimmed);
+      } catch {
+        // ignore storage quota errors
+      }
+      setApiKey(trimmed);
+      setSelectedModelId('');
+      try {
+        window.localStorage.removeItem(STORAGE_MODEL_ID);
+      } catch {
+        // ignore
+      }
+      void fetchModelsForKey(trimmed);
+    },
+    [fetchModelsForKey]
+  );
+
+  const handleRemoveApiKey = useCallback(() => {
+    try {
+      window.localStorage.removeItem(STORAGE_API_KEY);
+      window.localStorage.removeItem(STORAGE_MODEL_ID);
+    } catch {
+      // ignore
+    }
+    setApiKey('');
+    setModels([]);
+    setModelsError(null);
+    setSelectedModelId('');
+  }, []);
+
+  const handleSelectModel = useCallback((model: GeminiModelEntry) => {
+    setSelectedModelId(model.id);
+    try {
+      window.localStorage.setItem(STORAGE_MODEL_ID, model.id);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   // Cleanup blob URLs on unmount
   useEffect(() => {
     const urls = blobUrlsRef.current;
@@ -114,7 +252,7 @@ export default function StyleVideoTester() {
     };
   }, []);
 
-  // Auto-scroll chat feed when new runs or status updates happen
+  // Auto-scroll chat feed when new runs appear
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [runs.length]);
@@ -127,11 +265,7 @@ export default function StyleVideoTester() {
   );
 
   const updateStep = useCallback(
-    (
-      runId: string,
-      key: StepKey,
-      patch: Partial<StepRecord>
-    ) => {
+    (runId: string, key: StepKey, patch: Partial<StepRecord>) => {
       updateRun(runId, (run) => ({
         ...run,
         steps: run.steps.map((s) => (s.key === key ? { ...s, ...patch } : s)),
@@ -141,14 +275,15 @@ export default function StyleVideoTester() {
   );
 
   const appendDevError = useCallback(
-    (runId: string, errMessage: string) => {
+    (runId: string, errMessage: string, keyForMask?: string) => {
+      const safeMsg = maskApiKey(errMessage, keyForMask);
       updateRun(runId, (run) => ({
         ...run,
         dev: {
           ...run.dev,
-          errors: run.dev.errors.includes(errMessage)
+          errors: run.dev.errors.includes(safeMsg)
             ? run.dev.errors
-            : [...run.dev.errors, errMessage],
+            : [...run.dev.errors, safeMsg],
         },
       }));
     },
@@ -158,7 +293,6 @@ export default function StyleVideoTester() {
   // Global postMessage listener for sandboxed iframe verification + MediaRecorder
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
-      // Strictly accept messages only from our sandboxed iframe instance
       if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) {
         return;
       }
@@ -203,7 +337,8 @@ export default function StyleVideoTester() {
           rec.reject(new Error('Recorded video blob was empty or missing.'));
           return;
         }
-        const mimeType = typeof p.mimeType === 'string' ? p.mimeType : blob.type || 'video/webm';
+        const mimeType =
+          typeof p.mimeType === 'string' ? p.mimeType : blob.type || 'video/webm';
         const blobUrl = URL.createObjectURL(blob);
         blobUrlsRef.current.push(blobUrl);
         rec.resolve({
@@ -266,6 +401,13 @@ export default function StyleVideoTester() {
     }
   };
 
+  const handleOpenModelSheet = () => {
+    setModelSheetOpen(true);
+    if (apiKey && models.length === 0 && !modelsLoading) {
+      void fetchModelsForKey(apiKey);
+    }
+  };
+
   const runFrameCheckInIframe = useCallback(
     (iframeKey: string, html: string): Promise<FrameCheckResult> => {
       return new Promise((resolve) => {
@@ -278,7 +420,9 @@ export default function StyleVideoTester() {
             checkResolverRef.current = null;
             resolve({
               ok: false,
-              errors: ['Frame check timed out after 30 seconds waiting for sandboxed iframe.'],
+              errors: [
+                'Frame check timed out after 30 seconds waiting for sandboxed iframe.',
+              ],
               warnings: [],
               staticIssues,
               canvasWidth: 0,
@@ -306,11 +450,17 @@ export default function StyleVideoTester() {
   );
 
   const recordVideoInIframe = useCallback(
-    (iframeKey: string, runId: string, expectedDurSec: number): Promise<VideoRecordResult> => {
+    (
+      iframeKey: string,
+      runId: string,
+      expectedDurSec: number
+    ): Promise<VideoRecordResult> => {
       return new Promise((resolve, reject) => {
         const win = iframeRef.current?.contentWindow;
         if (!win) {
-          reject(new Error('Sandboxed iframe window is not available for recording.'));
+          reject(
+            new Error('Sandboxed iframe window is not available for recording.')
+          );
           return;
         }
 
@@ -318,7 +468,9 @@ export default function StyleVideoTester() {
         const timer = window.setTimeout(() => {
           if (recordResolverRef.current) {
             recordResolverRef.current = null;
-            reject(new Error(`Recording timed out after ${Math.round(timeoutMs / 1000)}s.`));
+            reject(
+              new Error(`Recording timed out after ${Math.round(timeoutMs / 1000)}s.`)
+            );
           }
         }, timeoutMs);
 
@@ -340,10 +492,22 @@ export default function StyleVideoTester() {
     []
   );
 
-  const handleSend = async () => {
-    const trimmedScript = script.trim();
-    if (!trimmedScript || !selectedStyle || isGenerating) return;
+  const selectedModel = models.find((m) => m.id === selectedModelId) ?? null;
 
+  const handleSend = async () => {
+    if (isGenerating) return;
+
+    // Without a key, Send opens the API Key sheet
+    if (!apiKey) {
+      setApiKeySheetOpen(true);
+      return;
+    }
+
+    const trimmedScript = script.trim();
+    if (!trimmedScript || !selectedStyle || !selectedModel) return;
+
+    const currentKey = apiKey;
+    const modelId = selectedModel.id;
     const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const style = selectedStyle;
 
@@ -355,7 +519,7 @@ export default function StyleVideoTester() {
       status: 'running',
       steps: createInitialSteps(),
       dev: {
-        modelId: GEMINI_MODEL_ID,
+        modelId,
         retries: [],
         errors: [],
       },
@@ -371,7 +535,7 @@ export default function StyleVideoTester() {
     }
 
     try {
-      // 1. Style list
+      // 1. Style list (server route)
       const listStart = performance.now();
       updateStep(runId, 'style_list', { status: 'running' });
       const listData = await loadStyles(false);
@@ -381,19 +545,20 @@ export default function StyleVideoTester() {
         detail: `${listData.totalCount} styles${listData.cached ? ' · cached' : ''}`,
       });
 
-      // 2. STYLE.md load
+      // 2. STYLE.md load (server route)
       const docStart = performance.now();
       updateStep(runId, 'style_md', { status: 'running' });
       const docRes = await fetch(`/api/styles/${encodeURIComponent(style.folder)}`);
       const docData = (await docRes.json()) as StyleDocResponse & { error?: string };
       if (!docRes.ok) {
-        const msg = docData.error || `Failed to load ${style.folder}/STYLE.md (${docRes.status}).`;
+        const msg =
+          docData.error || `Failed to load ${style.folder}/STYLE.md (${docRes.status}).`;
         updateStep(runId, 'style_md', {
           status: 'fail',
           durationMs: Math.round(performance.now() - docStart),
           error: msg,
         });
-        appendDevError(runId, msg);
+        appendDevError(runId, msg, currentKey);
         throw new Error(msg);
       }
       updateRun(runId, (r) => ({
@@ -412,100 +577,103 @@ export default function StyleVideoTester() {
         detail: `${formatBytes(docData.sizeBytes)}${docData.cached ? ' · cached' : ''}`,
       });
 
-      // 3. Plan
-      const planStart = performance.now();
+      // 3. Plan (direct browser call with BYOK key)
       updateStep(runId, 'plan', { status: 'running' });
-      const planRes = await fetch('/api/plan', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          script: trimmedScript,
-          style: {
-            nameEn: style.nameEn,
-            folder: style.folder,
-            category: style.category,
-          },
-          styleMd: docData.content,
-        }),
-      });
-      const planData = (await planRes.json()) as Partial<PlanApiResponse> & {
-        error?: string;
-      };
-      updateRun(runId, (r) => ({
-        ...r,
-        dev: {
-          ...r.dev,
-          modelId: planData.model ?? GEMINI_MODEL_ID,
-          planSystemInstruction: planData.systemInstruction,
-          planPromptSent: planData.promptSent,
-          planRawResponse: planData.rawResponse,
-          plan: planData.plan,
+      const planResult = await generateShotPlanClient({
+        apiKey: currentKey,
+        modelId,
+        script: trimmedScript,
+        style: {
+          nameEn: style.nameEn,
+          folder: style.folder,
+          category: style.category,
         },
-      }));
-      if (!planRes.ok || !planData.plan) {
-        const msg = planData.error || `Plan generation failed (${planRes.status}).`;
-        updateStep(runId, 'plan', {
-          status: 'fail',
-          durationMs: Math.round(performance.now() - planStart),
-          error: msg,
-        });
-        appendDevError(runId, msg);
-        throw new Error(msg);
-      }
-      updateStep(runId, 'plan', {
-        status: 'pass',
-        durationMs: planData.durationMs ?? Math.round(performance.now() - planStart),
-        detail: `${planData.plan.shots.length} shots · ${planData.plan.totalDurationSec.toFixed(1)}s${planData.plan.uses3D ? ' · 3D' : ''}`,
+        styleMd: docData.content,
       });
 
-      // 4. Code (initial)
-      const codeStart = performance.now();
-      updateStep(runId, 'code', { status: 'running' });
-      const codeRes = await fetch('/api/code', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          script: trimmedScript,
-          style: {
-            nameEn: style.nameEn,
-            folder: style.folder,
-            category: style.category,
-          },
-          styleMd: docData.content,
-          plan: planData.plan,
-        }),
-      });
-      const codeData = (await codeRes.json()) as Partial<CodeApiResponse> & {
-        error?: string;
-      };
       updateRun(runId, (r) => ({
         ...r,
         dev: {
           ...r.dev,
-          codeSystemInstruction: codeData.systemInstruction,
-          codePromptSent: codeData.promptSent,
-          codeRawResponse: codeData.rawResponse,
-          latestCode: codeData.html,
+          modelId: planResult.model,
+          planApiMethod: planResult.data?.apiMethod,
+          planSystemInstruction: planResult.systemInstruction,
+          planPromptSent: planResult.promptSent,
+          planRawResponse: planResult.rawResponse,
+          plan: planResult.data?.plan,
         },
       }));
-      if (!codeRes.ok || !codeData.html) {
-        const msg = codeData.error || `Code generation failed (${codeRes.status}).`;
-        updateStep(runId, 'code', {
+
+      if (!planResult.ok || !planResult.data?.plan) {
+        const msg = maskApiKey(
+          planResult.error || 'Plan generation failed.',
+          currentKey
+        );
+        updateStep(runId, 'plan', {
           status: 'fail',
-          durationMs: Math.round(performance.now() - codeStart),
+          durationMs: planResult.durationMs,
           error: msg,
         });
-        appendDevError(runId, msg);
+        appendDevError(runId, msg, currentKey);
         throw new Error(msg);
       }
+
+      const plan = planResult.data.plan;
+      updateStep(runId, 'plan', {
+        status: 'pass',
+        durationMs: planResult.durationMs,
+        detail: `${plan.shots.length} shots · ${plan.totalDurationSec.toFixed(1)}s${plan.uses3D ? ' · 3D' : ''}`,
+      });
+
+      // 4. Code (direct browser call with BYOK key)
+      updateStep(runId, 'code', { status: 'running' });
+      const codeResult = await generateCanvasCodeClient({
+        apiKey: currentKey,
+        modelId,
+        script: trimmedScript,
+        style: {
+          nameEn: style.nameEn,
+          folder: style.folder,
+          category: style.category,
+        },
+        styleMd: docData.content,
+        plan,
+      });
+
+      updateRun(runId, (r) => ({
+        ...r,
+        dev: {
+          ...r.dev,
+          codeApiMethod: codeResult.data?.apiMethod,
+          codeSystemInstruction: codeResult.systemInstruction,
+          codePromptSent: codeResult.promptSent,
+          codeRawResponse: codeResult.rawResponse,
+          latestCode: codeResult.data?.html,
+        },
+      }));
+
+      if (!codeResult.ok || !codeResult.data?.html) {
+        const msg = maskApiKey(
+          codeResult.error || 'Code generation failed.',
+          currentKey
+        );
+        updateStep(runId, 'code', {
+          status: 'fail',
+          durationMs: codeResult.durationMs,
+          error: msg,
+        });
+        appendDevError(runId, msg, currentKey);
+        throw new Error(msg);
+      }
+
+      let currentHtml = codeResult.data.html;
       updateStep(runId, 'code', {
         status: 'pass',
-        durationMs: codeData.durationMs ?? Math.round(performance.now() - codeStart),
-        detail: formatBytes(new Blob([codeData.html]).size),
+        durationMs: codeResult.durationMs,
+        detail: formatBytes(new Blob([currentHtml]).size),
       });
 
       // 5. Check + Retry loop (max 2 retries)
-      let currentHtml = codeData.html;
       let currentAttempt = 0;
       let lastCheck: FrameCheckResult | null = null;
       let finalIframeKey = `${runId}-a0`;
@@ -528,14 +696,14 @@ export default function StyleVideoTester() {
         });
         updateStep(runId, 'retry', { status: 'skipped', detail: 'not needed' });
       } else {
-        const initialFailMsg = lastCheck.errors.join(' | ');
+        const initialFailMsg = maskApiKey(lastCheck.errors.join(' | '), currentKey);
         updateStep(runId, 'check', {
           status: 'fail',
           durationMs: lastCheck.durationMs,
           detail: `${lastCheck.errors.length} issue(s)`,
           error: initialFailMsg,
         });
-        appendDevError(runId, `Check (initial): ${initialFailMsg}`);
+        appendDevError(runId, `Check (initial): ${initialFailMsg}`, currentKey);
 
         const retryStart = performance.now();
         while (!lastCheck.ok && currentAttempt < MAX_RETRIES) {
@@ -547,31 +715,27 @@ export default function StyleVideoTester() {
             detail: `attempt ${currentAttempt}/${MAX_RETRIES}`,
           });
 
-          const retryCodeStart = performance.now();
-          const retryRes = await fetch('/api/code', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              script: trimmedScript,
-              style: {
-                nameEn: style.nameEn,
-                folder: style.folder,
-                category: style.category,
-              },
-              styleMd: docData.content,
-              plan: planData.plan,
-              isRetry: true,
-              previousCode: currentHtml,
-              failureReport: failureSummary,
-            }),
+          const retryResult = await generateCanvasCodeClient({
+            apiKey: currentKey,
+            modelId,
+            script: trimmedScript,
+            style: {
+              nameEn: style.nameEn,
+              folder: style.folder,
+              category: style.category,
+            },
+            styleMd: docData.content,
+            plan,
+            isRetry: true,
+            previousCode: currentHtml,
+            failureReport: failureSummary,
           });
-          const retryData = (await retryRes.json()) as Partial<CodeApiResponse> & {
-            error?: string;
-          };
-          const retryCodeDur = retryData.durationMs ?? Math.round(performance.now() - retryCodeStart);
 
-          if (!retryRes.ok || !retryData.html) {
-            const retryErr = retryData.error || `Retry ${currentAttempt} code generation failed.`;
+          if (!retryResult.ok || !retryResult.data?.html) {
+            const retryErr = maskApiKey(
+              retryResult.error || `Retry ${currentAttempt} code generation failed.`,
+              currentKey
+            );
             updateRun(runId, (r) => ({
               ...r,
               dev: {
@@ -581,16 +745,16 @@ export default function StyleVideoTester() {
                   {
                     attempt: currentAttempt,
                     failureSummary,
-                    promptSent: retryData.promptSent,
-                    systemInstruction: retryData.systemInstruction,
-                    rawResponse: retryData.rawResponse,
-                    codeDurationMs: retryCodeDur,
+                    promptSent: retryResult.promptSent,
+                    systemInstruction: retryResult.systemInstruction,
+                    rawResponse: retryResult.rawResponse,
+                    codeDurationMs: retryResult.durationMs,
                     error: retryErr,
                   },
                 ],
               },
             }));
-            appendDevError(runId, `Retry ${currentAttempt}: ${retryErr}`);
+            appendDevError(runId, `Retry ${currentAttempt}: ${retryErr}`, currentKey);
             updateStep(runId, 'retry', {
               status: 'fail',
               durationMs: Math.round(performance.now() - retryStart),
@@ -599,7 +763,7 @@ export default function StyleVideoTester() {
             throw new Error(retryErr);
           }
 
-          currentHtml = retryData.html;
+          currentHtml = retryResult.data.html;
           finalIframeKey = `${runId}-a${currentAttempt}`;
           const retryCheck = await runFrameCheckInIframe(finalIframeKey, currentHtml);
           lastCheck = retryCheck;
@@ -608,6 +772,7 @@ export default function StyleVideoTester() {
             ...r,
             dev: {
               ...r.dev,
+              codeApiMethod: retryResult.data?.apiMethod ?? r.dev.codeApiMethod,
               latestCode: currentHtml,
               checkResult: retryCheck,
               retries: [
@@ -615,11 +780,12 @@ export default function StyleVideoTester() {
                 {
                   attempt: currentAttempt,
                   failureSummary,
-                  promptSent: retryData.promptSent,
-                  systemInstruction: retryData.systemInstruction,
-                  rawResponse: retryData.rawResponse,
-                  code: retryData.html,
-                  codeDurationMs: retryCodeDur,
+                  promptSent: retryResult.promptSent,
+                  systemInstruction: retryResult.systemInstruction,
+                  rawResponse: retryResult.rawResponse,
+                  code: retryResult.data?.html,
+                  codeDurationMs: retryResult.durationMs,
+                  apiMethod: retryResult.data?.apiMethod,
                   checkResult: retryCheck,
                   checkDurationMs: retryCheck.durationMs,
                 },
@@ -630,7 +796,8 @@ export default function StyleVideoTester() {
           if (!retryCheck.ok) {
             appendDevError(
               runId,
-              `Check (retry ${currentAttempt}): ${retryCheck.errors.join(' | ')}`
+              `Check (retry ${currentAttempt}): ${retryCheck.errors.join(' | ')}`,
+              currentKey
             );
           }
         }
@@ -642,7 +809,10 @@ export default function StyleVideoTester() {
             detail: `fixed on attempt ${currentAttempt}`,
           });
         } else {
-          const finalErr = lastCheck.errors.join('\n') || 'Verification failed after maximum retries.';
+          const finalErr = maskApiKey(
+            lastCheck.errors.join('\n') || 'Verification failed after maximum retries.',
+            currentKey
+          );
           updateStep(runId, 'retry', {
             status: 'fail',
             durationMs: Math.round(performance.now() - retryStart),
@@ -659,7 +829,7 @@ export default function StyleVideoTester() {
       const video = await recordVideoInIframe(
         finalIframeKey,
         runId,
-        lastCheck.dur || planData.plan.totalDurationSec
+        lastCheck.dur || plan.totalDurationSec
       );
       updateStep(runId, 'record', {
         status: 'pass',
@@ -678,8 +848,11 @@ export default function StyleVideoTester() {
         },
       }));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      appendDevError(runId, msg);
+      const msg = maskApiKey(
+        err instanceof Error ? err.message : String(err),
+        currentKey
+      );
+      appendDevError(runId, msg, currentKey);
       updateRun(runId, (r) => ({
         ...r,
         status: 'failed',
@@ -688,7 +861,6 @@ export default function StyleVideoTester() {
       }));
     } finally {
       setIsGenerating(false);
-      // Unmount sandbox iframe once run finishes to free GPU/canvas memory
       activeIframeKeyRef.current = null;
       checkResolverRef.current = null;
       recordResolverRef.current = null;
@@ -699,7 +871,9 @@ export default function StyleVideoTester() {
   const activeRun =
     runs.find((r) => r.id === activeRunId) ?? runs[runs.length - 1] ?? null;
 
-  const canSend = script.trim().length > 0 && Boolean(selectedStyle) && !isGenerating;
+  // Without a key, Send remains clickable so it opens the API Key sheet.
+  // With a key saved, Send stays disabled until a model, style, and script are set.
+  const canSend = !isGenerating && (!apiKey || (script.trim().length > 0 && Boolean(selectedStyle) && Boolean(selectedModel)));
 
   const handleTextareaChange = (val: string) => {
     setScript(val);
@@ -712,7 +886,7 @@ export default function StyleVideoTester() {
 
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-[#0B0C0E] text-[#F2F3F5]">
-      {/* Hidden offscreen sandboxed iframe for verification + MediaRecorder */}
+      {/* Hidden offscreen sandboxed iframe (allow-scripts ONLY, never allow-same-origin) */}
       {sandbox && (
         <iframe
           ref={iframeRef}
@@ -738,23 +912,37 @@ export default function StyleVideoTester() {
       {/* Main chat column */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Header (single compact row, <= 52px) */}
-        <header className="flex h-[52px] shrink-0 items-center justify-between gap-4 border-b border-[#1D2028] bg-[#0B0C0E]/95 px-4 backdrop-blur-sm sm:px-6">
+        <header className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-[#1D2028] bg-[#0B0C0E]/95 px-4 backdrop-blur-sm sm:px-6">
           <h1 className="font-display text-base font-semibold tracking-tight text-[#F2F3F5] whitespace-nowrap shrink-0">
             Style Video Tester
           </h1>
-          <button
-            type="button"
-            onClick={() => setDevOpen((prev) => !prev)}
-            aria-pressed={devOpen}
-            className={`inline-flex min-h-[38px] items-center gap-2 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C] ${
-              devOpen
-                ? 'border-[#E5A93C]/50 bg-[#E5A93C]/12 text-[#E5A93C]'
-                : 'border-[#232730] bg-[#121418] text-[#CBD0DA] hover:bg-[#171A20] hover:text-[#F2F3F5]'
-            }`}
-          >
-            <Code2 className="h-3.5 w-3.5" />
-            <span>Developer</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setApiKeySheetOpen(true)}
+              className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C] ${
+                apiKey
+                  ? 'border-[#232730] bg-[#121418] text-[#CBD0DA] hover:bg-[#171A20] hover:text-[#F2F3F5]'
+                  : 'border-[#E5A93C]/45 bg-[#E5A93C]/10 text-[#E5A93C] hover:bg-[#E5A93C]/20'
+              }`}
+            >
+              <KeyRound className={`h-3.5 w-3.5 ${apiKey ? 'text-[#E5A93C]' : ''}`} />
+              <span>API Key</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDevOpen((prev) => !prev)}
+              aria-pressed={devOpen}
+              className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C] ${
+                devOpen
+                  ? 'border-[#E5A93C]/50 bg-[#E5A93C]/12 text-[#E5A93C]'
+                  : 'border-[#232730] bg-[#121418] text-[#CBD0DA] hover:bg-[#171A20] hover:text-[#F2F3F5]'
+              }`}
+            >
+              <Code2 className="h-3.5 w-3.5" />
+              <span>Developer</span>
+            </button>
+          </div>
         </header>
 
         {/* Chat feed */}
@@ -806,42 +994,63 @@ export default function StyleVideoTester() {
               </div>
             )}
 
-            {/* Input controls */}
-            <div className="flex items-end gap-2">
-              <button
-                type="button"
-                onClick={handleOpenSheet}
-                disabled={isGenerating}
-                className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl border border-[#252A34] bg-[#121418] px-3 text-xs font-medium text-[#E6E8EC] transition-colors hover:bg-[#191D25] disabled:opacity-50 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C]"
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5 text-[#E5A93C]" />
-                <span>Select Style</span>
-              </button>
+            {/* Controls row: Style & Model pickers beside script input */}
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleOpenSheet}
+                  disabled={isGenerating}
+                  className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl border border-[#252A34] bg-[#121418] px-3 text-xs font-medium text-[#E6E8EC] transition-colors hover:bg-[#191D25] disabled:opacity-50 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C]"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5 text-[#E5A93C]" />
+                  <span>Select Style</span>
+                </button>
 
-              <textarea
-                ref={textareaRef}
-                rows={1}
-                value={script}
-                onChange={(e) => handleTextareaChange(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey && canSend) {
-                    e.preventDefault();
-                    void handleSend();
-                  }
-                }}
-                placeholder="Write a script (বাংলা or English)…"
-                className="min-h-[44px] max-h-32 flex-1 resize-none rounded-xl border border-[#252A34] bg-[#121418] px-3.5 py-2.5 text-sm leading-snug text-[#F2F3F5] placeholder-[#666D7A] font-bengali-aware focus-visible:border-[#E5A93C] focus-visible:outline-none"
-              />
+                <button
+                  type="button"
+                  onClick={handleOpenModelSheet}
+                  disabled={isGenerating}
+                  title={selectedModel ? `${selectedModel.displayName} (${selectedModel.id})` : 'Select Model'}
+                  className="inline-flex min-h-[44px] max-w-[200px] min-w-0 items-center gap-1.5 rounded-xl border border-[#252A34] bg-[#121418] px-3 text-xs font-medium text-[#E6E8EC] transition-colors hover:bg-[#191D25] disabled:opacity-50 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C]"
+                >
+                  <Cpu className="h-3.5 w-3.5 shrink-0 text-[#E5A93C]" />
+                  <span className="truncate">
+                    {modelsLoading
+                      ? 'Loading…'
+                      : selectedModel
+                        ? selectedModel.displayName
+                        : 'Select Model'}
+                  </span>
+                </button>
+              </div>
 
-              <button
-                type="button"
-                onClick={() => void handleSend()}
-                disabled={!canSend}
-                aria-label="Send"
-                className="inline-flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl bg-[#E5A93C] text-[#0B0C0E] transition-colors hover:bg-[#EEB854] disabled:cursor-not-allowed disabled:bg-[#232730] disabled:text-[#666D7A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0B0C0E]"
-              >
-                <ArrowUp className="h-4 w-4 stroke-[2.5]" />
-              </button>
+              <div className="flex min-w-0 flex-1 items-end gap-2">
+                <textarea
+                  ref={textareaRef}
+                  rows={1}
+                  value={script}
+                  onChange={(e) => handleTextareaChange(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey && canSend) {
+                      e.preventDefault();
+                      void handleSend();
+                    }
+                  }}
+                  placeholder="Write a script (বাংলা or English)…"
+                  className="min-h-[44px] max-h-32 flex-1 resize-none rounded-xl border border-[#252A34] bg-[#121418] px-3.5 py-2.5 text-sm leading-snug text-[#F2F3F5] placeholder-[#666D7A] font-bengali-aware focus-visible:border-[#E5A93C] focus-visible:outline-none"
+                />
+
+                <button
+                  type="button"
+                  onClick={() => void handleSend()}
+                  disabled={!canSend}
+                  aria-label="Send"
+                  className="inline-flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl bg-[#E5A93C] text-[#0B0C0E] transition-colors hover:bg-[#EEB854] disabled:cursor-not-allowed disabled:bg-[#232730] disabled:text-[#666D7A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0B0C0E]"
+                >
+                  <ArrowUp className="h-4 w-4 stroke-[2.5]" />
+                </button>
+              </div>
             </div>
 
             {/* Required footer credit */}
@@ -911,6 +1120,29 @@ export default function StyleVideoTester() {
           </div>
         )}
       </AnimatePresence>
+
+      {/* API Key mobile sheet */}
+      <ApiKeySheet
+        open={apiKeySheetOpen}
+        onClose={() => setApiKeySheetOpen(false)}
+        savedKey={apiKey}
+        onSaveKey={handleSaveApiKey}
+        onRemoveKey={handleRemoveApiKey}
+      />
+
+      {/* Searchable Model Picker sheet */}
+      <ModelSheetModal
+        open={modelSheetOpen}
+        onClose={() => setModelSheetOpen(false)}
+        onSelect={handleSelectModel}
+        selectedModelId={selectedModelId}
+        models={models}
+        loading={modelsLoading}
+        error={modelsError}
+        hasApiKey={Boolean(apiKey)}
+        onRetry={() => void fetchModelsForKey(apiKey)}
+        onOpenApiKey={() => setApiKeySheetOpen(true)}
+      />
 
       {/* Select Style searchable bottom sheet */}
       <StyleSheetModal

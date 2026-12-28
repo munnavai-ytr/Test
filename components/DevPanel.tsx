@@ -168,6 +168,14 @@ export default function DevPanel({ run, onClose }: DevPanelProps) {
                     <dt className="text-[#8E95A2]">Model ID</dt>
                     <dd className="font-mono text-[#F2F3F5]">{run.dev.modelId}</dd>
                   </div>
+                  {(run.dev.planApiMethod || run.dev.codeApiMethod) && (
+                    <div className="flex items-center justify-between gap-3 py-2">
+                      <dt className="text-[#8E95A2]">API method</dt>
+                      <dd className="font-mono text-[#CBD0DA]">
+                        {run.dev.codeApiMethod ?? run.dev.planApiMethod}
+                      </dd>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between gap-3 py-2">
                     <dt className="text-[#8E95A2]">Style file</dt>
                     <dd className="truncate font-mono text-[#F2F3F5]">

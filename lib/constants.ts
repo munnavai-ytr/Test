@@ -1,9 +1,3 @@
-/**
- * Single source of truth for the Gemini model ID used across all server routes.
- * Uses `gemini-helium` (free-tier compatible; paid Gemini Pro requires a billing-enabled key).
- */
-export const GEMINI_MODEL_ID = 'gemini-helium';
-
 export const LEMO_REPO_URL = 'https://github.com/lemomo-ai/lemo-opuscar';
 export const LEMO_LICENSE_URL = 'https://creativecommons.org/licenses/by-nc/4.0/';
 
@@ -27,3 +21,7 @@ export const IMAGE_GEN_DISABLED_REASON =
 export const MAX_RETRIES = 2;
 export const CANVAS_WIDTH = 720;
 export const CANVAS_HEIGHT = 1280;
+
+export const GEMINI_API_TIMEOUT_MS = 300_000; // 300 seconds
+export const STORAGE_API_KEY = 'svt_gemini_api_key';
+export const STORAGE_MODEL_ID = 'svt_selected_model_id';

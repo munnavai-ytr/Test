@@ -2,5 +2,5 @@
   "name": "Style Video Tester",
   "description": "Test Lemo-Opuscar video styles with Bengali or English scripts rendered deterministically on a 9:16 canvas.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }

@@ -57,8 +57,19 @@ export interface ShotPlan {
   shots: ShotItem[];
 }
 
+export interface GeminiModelEntry {
+  id: string;
+  resourceName: string;
+  displayName: string;
+  description?: string;
+  supportedActions?: string[];
+}
+
+export type GeminiApiMethod = 'interactions.create' | 'models.generateContent';
+
 export interface PlanApiResponse {
   model: string;
+  apiMethod?: GeminiApiMethod;
   systemInstruction: string;
   promptSent: string;
   rawResponse: string;
@@ -68,6 +79,7 @@ export interface PlanApiResponse {
 
 export interface CodeApiResponse {
   model: string;
+  apiMethod?: GeminiApiMethod;
   systemInstruction: string;
   promptSent: string;
   rawResponse: string;
@@ -142,6 +154,7 @@ export interface RetryAttemptLog {
   rawResponse?: string;
   code?: string;
   codeDurationMs?: number;
+  apiMethod?: GeminiApiMethod;
   checkResult?: FrameCheckResult;
   checkDurationMs?: number;
   error?: string;
@@ -149,6 +162,8 @@ export interface RetryAttemptLog {
 
 export interface RunDevTelemetry {
   modelId: string;
+  planApiMethod?: GeminiApiMethod;
+  codeApiMethod?: GeminiApiMethod;
   styleFileName?: string;
   styleFileSizeBytes?: number;
   styleSourceUrl?: string;

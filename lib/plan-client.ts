@@ -1,27 +1,14 @@
-import { NextRequest, NextResponse } from 'next/server';
+'use client';
+
 import {
-  formatGeminiError,
-  GEMINI_MODEL_ID,
-  getGeminiClient,
+  formatClientGeminiError,
+  generateTextWithFallback,
   hasBengaliScript,
   stripMarkdownCodeFence,
-} from '@/lib/gemini';
-import type { ShotItem, ShotPlan } from '@/lib/types';
+} from './gemini-client';
+import type { PlanApiResponse, ShotItem, ShotPlan } from './types';
 
-export const dynamic = 'force-dynamic';
-export const maxDuration = 120;
-
-interface PlanRequestBody {
-  script?: unknown;
-  style?: {
-    nameEn?: unknown;
-    folder?: unknown;
-    category?: unknown;
-  };
-  styleMd?: unknown;
-}
-
-const PLAN_JSON_SCHEMA = {
+const PLAN_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
   properties: {
     title: { type: 'string' },
@@ -89,7 +76,10 @@ function sanitizeShotPlan(raw: unknown): ShotPlan {
       ? Math.max(0, Math.round(Number(item.startSec) * 100) / 100)
       : idx * (totalDur / rawShots.length);
     const endSec = Number.isFinite(Number(item.endSec))
-      ? Math.min(totalDur, Math.max(startSec + 0.2, Math.round(Number(item.endSec) * 100) / 100))
+      ? Math.min(
+          totalDur,
+          Math.max(startSec + 0.2, Math.round(Number(item.endSec) * 100) / 100)
+        )
       : Math.min(totalDur, (idx + 1) * (totalDur / rawShots.length));
 
     return {
@@ -117,8 +107,14 @@ function sanitizeShotPlan(raw: unknown): ShotPlan {
     : [];
 
   return {
-    title: typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : 'Untitled Shot Plan',
-    language: typeof obj.language === 'string' && obj.language.trim() ? obj.language.trim() : 'en',
+    title:
+      typeof obj.title === 'string' && obj.title.trim()
+        ? obj.title.trim()
+        : 'Untitled Shot Plan',
+    language:
+      typeof obj.language === 'string' && obj.language.trim()
+        ? obj.language.trim()
+        : 'en',
     totalDurationSec: totalDur,
     uses3D: Boolean(obj.uses3D),
     visualPalette: palette,
@@ -128,46 +124,55 @@ function sanitizeShotPlan(raw: unknown): ShotPlan {
   };
 }
 
-export async function POST(req: NextRequest) {
-  const started = Date.now();
+export interface GeneratePlanInput {
+  apiKey: string;
+  modelId: string;
+  script: string;
+  style: {
+    nameEn: string;
+    folder: string;
+    category: string;
+  };
+  styleMd: string;
+}
+
+export interface GeneratePlanResult {
+  ok: boolean;
+  data?: PlanApiResponse;
+  error?: string;
+  model: string;
+  systemInstruction: string;
+  promptSent: string;
+  rawResponse: string;
+  durationMs: number;
+}
+
+export async function generateShotPlanClient(
+  input: GeneratePlanInput
+): Promise<GeneratePlanResult> {
+  const started = performance.now();
   let systemInstruction = '';
   let promptSent = '';
   let rawResponse = '';
 
   try {
-    const body = (await req.json()) as PlanRequestBody;
-    const script = typeof body.script === 'string' ? body.script.trim() : '';
-    const styleName =
-      typeof body.style?.nameEn === 'string' ? body.style.nameEn.trim() : '';
-    const styleFolder =
-      typeof body.style?.folder === 'string' ? body.style.folder.trim() : '';
-    const styleCategory =
-      typeof body.style?.category === 'string' ? body.style.category.trim() : '';
-    const styleMd = typeof body.styleMd === 'string' ? body.styleMd : '';
+    const script = input.script.trim();
+    const styleName = input.style.nameEn.trim();
+    const styleFolder = input.style.folder.trim();
+    const styleCategory = input.style.category.trim();
+    const styleMd = input.styleMd;
 
     if (!script) {
-      return NextResponse.json(
-        { error: 'Script text is required.' },
-        { status: 400 }
-      );
+      throw new Error('Script text is required.');
     }
     if (script.length > 6000) {
-      return NextResponse.json(
-        { error: 'Script is too long (maximum 6,000 characters).' },
-        { status: 400 }
-      );
+      throw new Error('Script is too long (maximum 6,000 characters).');
     }
     if (!styleFolder || !styleMd.trim()) {
-      return NextResponse.json(
-        { error: 'Style metadata and full STYLE.md text are required.' },
-        { status: 400 }
-      );
+      throw new Error('Style metadata and full STYLE.md text are required.');
     }
     if (styleMd.length > 120_000) {
-      return NextResponse.json(
-        { error: 'STYLE.md payload exceeds maximum size.' },
-        { status: 400 }
-      );
+      throw new Error('STYLE.md payload exceeds maximum size.');
     }
 
     const usesBengali = hasBengaliScript(script);
@@ -176,15 +181,16 @@ export async function POST(req: NextRequest) {
       10,
       Math.min(45, Math.round(wordCount / 2.2) + 4)
     );
-    const isLikely3D = /3d|miniature|diorama|voxel|low-poly|projection on white model/i.test(
-      `${styleCategory} ${styleName} ${styleFolder}`
-    );
+    const isLikely3D =
+      /3d|miniature|diorama|voxel|low-poly|projection on white model/i.test(
+        `${styleCategory} ${styleName} ${styleFolder}`
+      );
 
     systemInstruction = [
       'You are a motion-design director creating a deterministic 9:16 (720x1280) silent canvas video shot plan.',
       'Follow the provided STYLE.md aesthetic grammar, palette, composition, pacing, and motion rules closely.',
       'STRICT RULES:',
-      '1. Keep the user\'s EXACT words and language (Bengali stays Bengali, English stays English, mixed stays mixed). Do NOT translate, rewrite facts, or add filler slogans.',
+      "1. Keep the user's EXACT words and language (Bengali stays Bengali, English stays English, mixed stays mixed). Do NOT translate, rewrite facts, or add filler slogans.",
       '2. NEVER invent facts, numbers, dates, statistics, or claims that are not in the user script.',
       '3. Set totalDurationSec strictly between 10 and 45 seconds based on the script length (rough guideline: ~' +
         suggestedDuration +
@@ -211,27 +217,15 @@ export async function POST(req: NextRequest) {
       'Produce the JSON shot list plan now.',
     ].join('\n');
 
-    const ai = getGeminiClient();
-    const interaction = await ai.interactions.create({
-      model: GEMINI_MODEL_ID,
-      system_instruction: systemInstruction,
-      input: promptSent,
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: PLAN_JSON_SCHEMA,
-      },
+    const result = await generateTextWithFallback({
+      apiKey: input.apiKey,
+      modelId: input.modelId,
+      systemInstruction,
+      prompt: promptSent,
+      jsonSchema: PLAN_JSON_SCHEMA,
     });
 
-    rawResponse = interaction.output_text?.trim() ?? '';
-    if (!rawResponse) {
-      throw new Error(
-        `Gemini returned an empty response (status: ${String(
-          (interaction as { status?: string }).status ?? 'unknown'
-        )}).`
-      );
-    }
+    rawResponse = result.rawText;
 
     const cleanedJson = stripMarkdownCodeFence(rawResponse, 'json');
     let parsed: unknown;
@@ -246,30 +240,34 @@ export async function POST(req: NextRequest) {
     }
 
     const plan = sanitizeShotPlan(parsed);
+    const durationMs = Math.round(performance.now() - started);
 
-    return NextResponse.json(
-      {
-        model: GEMINI_MODEL_ID,
+    return {
+      ok: true,
+      model: input.modelId,
+      systemInstruction,
+      promptSent,
+      rawResponse,
+      durationMs,
+      data: {
+        model: input.modelId,
+        apiMethod: result.apiMethod,
         systemInstruction,
         promptSent,
         rawResponse,
         plan,
-        durationMs: Date.now() - started,
+        durationMs,
       },
-      { status: 200 }
-    );
+    };
   } catch (err) {
-    const formatted = formatGeminiError(err);
-    return NextResponse.json(
-      {
-        error: formatted.message,
-        model: GEMINI_MODEL_ID,
-        systemInstruction,
-        promptSent,
-        rawResponse,
-        durationMs: Date.now() - started,
-      },
-      { status: formatted.status }
-    );
+    return {
+      ok: false,
+      error: formatClientGeminiError(err, input.apiKey, input.modelId),
+      model: input.modelId,
+      systemInstruction,
+      promptSent,
+      rawResponse,
+      durationMs: Math.round(performance.now() - started),
+    };
   }
 }

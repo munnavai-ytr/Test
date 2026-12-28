@@ -1,69 +1,72 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { CANVAS_HEIGHT, CANVAS_WIDTH, THREE_JS_CDN_URL } from '@/lib/constants';
+'use client';
+
+import { CANVAS_HEIGHT, CANVAS_WIDTH, THREE_JS_CDN_URL } from './constants';
 import {
   extractHtmlDocument,
-  formatGeminiError,
-  GEMINI_MODEL_ID,
-  getGeminiClient,
+  formatClientGeminiError,
+  generateTextWithFallback,
   hasBengaliScript,
-} from '@/lib/gemini';
-import type { ShotPlan } from '@/lib/types';
+} from './gemini-client';
+import type { CodeApiResponse, ShotPlan } from './types';
 
-export const dynamic = 'force-dynamic';
-export const maxDuration = 120;
-
-interface CodeRequestBody {
-  script?: unknown;
-  style?: {
-    nameEn?: unknown;
-    folder?: unknown;
-    category?: unknown;
+export interface GenerateCodeInput {
+  apiKey: string;
+  modelId: string;
+  script: string;
+  style: {
+    nameEn: string;
+    folder: string;
+    category: string;
   };
-  styleMd?: unknown;
-  plan?: ShotPlan;
-  isRetry?: unknown;
-  previousCode?: unknown;
-  failureReport?: unknown;
+  styleMd: string;
+  plan: ShotPlan;
+  isRetry?: boolean;
+  previousCode?: string;
+  failureReport?: string;
 }
 
-export async function POST(req: NextRequest) {
-  const started = Date.now();
+export interface GenerateCodeResult {
+  ok: boolean;
+  data?: CodeApiResponse;
+  error?: string;
+  model: string;
+  systemInstruction: string;
+  promptSent: string;
+  rawResponse: string;
+  durationMs: number;
+}
+
+export async function generateCanvasCodeClient(
+  input: GenerateCodeInput
+): Promise<GenerateCodeResult> {
+  const started = performance.now();
   let systemInstruction = '';
   let promptSent = '';
   let rawResponse = '';
 
   try {
-    const body = (await req.json()) as CodeRequestBody;
-    const script = typeof body.script === 'string' ? body.script.trim() : '';
-    const styleName =
-      typeof body.style?.nameEn === 'string' ? body.style.nameEn.trim() : '';
-    const styleFolder =
-      typeof body.style?.folder === 'string' ? body.style.folder.trim() : '';
-    const styleCategory =
-      typeof body.style?.category === 'string' ? body.style.category.trim() : '';
-    const styleMd = typeof body.styleMd === 'string' ? body.styleMd : '';
-    const plan = body.plan;
-    const isRetry = Boolean(body.isRetry);
-    const previousCode =
-      typeof body.previousCode === 'string' ? body.previousCode : '';
-    const failureReport =
-      typeof body.failureReport === 'string' ? body.failureReport : '';
+    const script = input.script.trim();
+    const styleName = input.style.nameEn.trim();
+    const styleFolder = input.style.folder.trim();
+    const styleCategory = input.style.category.trim();
+    const styleMd = input.styleMd;
+    const plan = input.plan;
+    const isRetry = Boolean(input.isRetry);
+    const previousCode = input.previousCode ?? '';
+    const failureReport = input.failureReport ?? '';
 
     if (!script || !styleFolder || !styleMd.trim() || !plan) {
-      return NextResponse.json(
-        { error: 'script, style, styleMd, and plan are required.' },
-        { status: 400 }
-      );
+      throw new Error('script, style, styleMd, and plan are required.');
     }
 
     if (styleMd.length > 120_000 || previousCode.length > 250_000) {
-      return NextResponse.json(
-        { error: 'Input payload exceeds allowed limits.' },
-        { status: 400 }
-      );
+      throw new Error('Input payload exceeds allowed limits.');
     }
 
-    const totalDur = Math.max(10, Math.min(45, Number(plan.totalDurationSec) || 15));
+    const totalDur = Math.max(
+      10,
+      Math.min(45, Number(plan.totalDurationSec) || 15)
+    );
     const planText = JSON.stringify(plan, null, 2);
     const needsBengali = hasBengaliScript(`${script}\n${planText}`);
     const allowThree = Boolean(plan.uses3D);
@@ -90,7 +93,7 @@ export async function POST(req: NextRequest) {
       '7. NO audio, NO WebAudio, NO <audio>, NO <video>, NO external images (<img>, background-image url), NO fetch/XMLHttpRequest, NO WebSockets, NO window.alert/confirm/prompt/open, NO localStorage.',
       `8. SAFE MARGINS: keep ALL on-screen text strictly inside x=[56, ${CANVAS_WIDTH - 56}] and y=[96, ${CANVAS_HEIGHT - 96}]. Wrap long lines manually using ctx.measureText(). Never let text overflow or clip.`,
       '9. NO blank frames: every sampled timestamp from 0.03*DUR through 0.97*DUR must show clear, styled visual content with strong contrast and clear motion/change across shots.',
-      '10. Keep the user\'s EXACT words and language from the shot plan. Never invent facts or numbers.',
+      "10. Keep the user's EXACT words and language from the shot plan. Never invent facts or numbers.",
       '11. Completely IGNORE all STYLE.md instructions about audio, voiceover, music, ffmpeg, Node.js, Python, Playwright, or external tools.',
       '12. Make the visual craft extraordinary: faithfully translate STYLE.md textures (procedural paper grain via precomputed offscreen canvas, halftone dots, grids, ink strokes, layered shadows, geometric typography, smooth easing curves) directly into deterministic Canvas code.',
     ].join('\n');
@@ -135,22 +138,14 @@ export async function POST(req: NextRequest) {
       ].join('\n');
     }
 
-    const ai = getGeminiClient();
-    const interaction = await ai.interactions.create({
-      model: GEMINI_MODEL_ID,
-      system_instruction: systemInstruction,
-      input: promptSent,
-      store: false,
+    const result = await generateTextWithFallback({
+      apiKey: input.apiKey,
+      modelId: input.modelId,
+      systemInstruction,
+      prompt: promptSent,
     });
 
-    rawResponse = interaction.output_text?.trim() ?? '';
-    if (!rawResponse) {
-      throw new Error(
-        `Gemini returned an empty code response (status: ${String(
-          (interaction as { status?: string }).status ?? 'unknown'
-        )}).`
-      );
-    }
+    rawResponse = result.rawText;
 
     const html = extractHtmlDocument(rawResponse);
     if (!/<canvas[\s>]/i.test(html) || !/<html[\s>]/i.test(html)) {
@@ -159,29 +154,34 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    return NextResponse.json(
-      {
-        model: GEMINI_MODEL_ID,
+    const durationMs = Math.round(performance.now() - started);
+
+    return {
+      ok: true,
+      model: input.modelId,
+      systemInstruction,
+      promptSent,
+      rawResponse,
+      durationMs,
+      data: {
+        model: input.modelId,
+        apiMethod: result.apiMethod,
         systemInstruction,
         promptSent,
         rawResponse,
         html,
-        durationMs: Date.now() - started,
+        durationMs,
       },
-      { status: 200 }
-    );
+    };
   } catch (err) {
-    const formatted = formatGeminiError(err);
-    return NextResponse.json(
-      {
-        error: formatted.message,
-        model: GEMINI_MODEL_ID,
-        systemInstruction,
-        promptSent,
-        rawResponse,
-        durationMs: Date.now() - started,
-      },
-      { status: formatted.status }
-    );
+    return {
+      ok: false,
+      error: formatClientGeminiError(err, input.apiKey, input.modelId),
+      model: input.modelId,
+      systemInstruction,
+      promptSent,
+      rawResponse,
+      durationMs: Math.round(performance.now() - started),
+    };
   }
 }
