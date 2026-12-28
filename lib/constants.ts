@@ -1,8 +1,8 @@
 /**
  * Single source of truth for the Gemini model ID used across all server routes.
- * Uses the strongest Gemini Pro model available (`gemini-4-neon`).
+ * Uses `gemini-helium` (free-tier compatible; paid Gemini Pro requires a billing-enabled key).
  */
-export const GEMINI_MODEL_ID = 'gemini-4-neon';
+export const GEMINI_MODEL_ID = 'gemini-helium';
 
 export const LEMO_REPO_URL = 'https://github.com/lemomo-ai/lemo-opuscar';
 export const LEMO_LICENSE_URL = 'https://creativecommons.org/licenses/by-nc/4.0/';

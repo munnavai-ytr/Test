@@ -108,9 +108,9 @@ export function formatGeminiError(err: unknown): {
       ' Check your GEMINI_API_KEY in Settings > Secrets and confirm it is valid for this model.';
   } else if (/RESOURCE_EXHAUSTED|429|quota/i.test(rawMsg)) {
     hint =
-      ' Quota or rate limit hit. Paid-tier models like ' +
+      ' Quota or rate limit hit for ' +
       GEMINI_MODEL_ID +
-      ' require a billing-enabled key in Settings > Secrets.';
+      '. Wait a moment and retry, or upgrade your API key quota in Settings > Secrets.';
   } else if (/NOT_FOUND|404/i.test(rawMsg)) {
     hint = ` Verify that model "${GEMINI_MODEL_ID}" is available for your API key.`;
   }
