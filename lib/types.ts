@@ -1,0 +1,186 @@
+export interface StyleEntry {
+  nameEn: string;
+  nameZh: string;
+  folder: string;
+  category: string;
+  formerly: string;
+  demo: string;
+  disabled: boolean;
+  disabledReason?: string;
+  styleMdPath: string;
+}
+
+export interface StyleCategoryGroup {
+  category: string;
+  styles: StyleEntry[];
+}
+
+export interface StylesListResponse {
+  categories: StyleCategoryGroup[];
+  totalCount: number;
+  disabledCount: number;
+  sourceUrl: string;
+  sizeBytes: number;
+  cached: boolean;
+  fetchedAt: string;
+  durationMs: number;
+}
+
+export interface StyleDocResponse {
+  folder: string;
+  fileName: string;
+  sourceUrl: string;
+  content: string;
+  sizeBytes: number;
+  cached: boolean;
+  fetchedAt: string;
+  durationMs: number;
+}
+
+export interface ShotItem {
+  id: number;
+  startSec: number;
+  endSec: number;
+  onScreenText: string;
+  visuals: string;
+  motion: string;
+  transition: string;
+}
+
+export interface ShotPlan {
+  title: string;
+  language: string;
+  totalDurationSec: number;
+  uses3D: boolean;
+  visualPalette: string[];
+  typographyNotes: string;
+  shots: ShotItem[];
+}
+
+export interface PlanApiResponse {
+  model: string;
+  systemInstruction: string;
+  promptSent: string;
+  rawResponse: string;
+  plan: ShotPlan;
+  durationMs: number;
+}
+
+export interface CodeApiResponse {
+  model: string;
+  systemInstruction: string;
+  promptSent: string;
+  rawResponse: string;
+  html: string;
+  durationMs: number;
+}
+
+export interface FrameCheckSample {
+  index: number;
+  t: number;
+  meanLuma: number;
+  stdDevLuma: number;
+  nonTransparentPct: number;
+  diffFromPrev: number;
+  diffFromFirst: number;
+  blank: boolean;
+  error?: string;
+}
+
+export interface FrameCheckResult {
+  ok: boolean;
+  errors: string[];
+  warnings: string[];
+  staticIssues: string[];
+  canvasWidth: number;
+  canvasHeight: number;
+  contextType: string;
+  dur: number;
+  readyReached: boolean;
+  frames: FrameCheckSample[];
+  blankCount: number;
+  maxDiff: number;
+  durationMs: number;
+}
+
+export interface VideoRecordResult {
+  blobUrl: string;
+  mimeType: string;
+  formatLabel: string;
+  sizeBytes: number;
+  durationSec: number;
+  framesDrawn: number;
+  recordingFps: number;
+  wallTimeMs: number;
+}
+
+export type StepKey =
+  | 'style_list'
+  | 'style_md'
+  | 'plan'
+  | 'code'
+  | 'check'
+  | 'retry'
+  | 'record';
+
+export type StepStatus = 'pending' | 'running' | 'pass' | 'fail' | 'skipped';
+
+export interface StepRecord {
+  key: StepKey;
+  label: string;
+  status: StepStatus;
+  durationMs?: number;
+  detail?: string;
+  error?: string;
+}
+
+export interface RetryAttemptLog {
+  attempt: number;
+  failureSummary: string;
+  promptSent?: string;
+  systemInstruction?: string;
+  rawResponse?: string;
+  code?: string;
+  codeDurationMs?: number;
+  checkResult?: FrameCheckResult;
+  checkDurationMs?: number;
+  error?: string;
+}
+
+export interface RunDevTelemetry {
+  modelId: string;
+  styleFileName?: string;
+  styleFileSizeBytes?: number;
+  styleSourceUrl?: string;
+  styleCached?: boolean;
+  planSystemInstruction?: string;
+  planPromptSent?: string;
+  planRawResponse?: string;
+  plan?: ShotPlan;
+  codeSystemInstruction?: string;
+  codePromptSent?: string;
+  codeRawResponse?: string;
+  latestCode?: string;
+  retries: RetryAttemptLog[];
+  checkResult?: FrameCheckResult;
+  video?: VideoRecordResult;
+  errors: string[];
+}
+
+export interface ChatRunItem {
+  id: string;
+  createdAt: string;
+  script: string;
+  style: StyleEntry;
+  status: 'running' | 'complete' | 'failed';
+  recordProgress?: {
+    pct: number;
+    currentTime: number;
+    dur: number;
+    fps: number;
+  };
+  steps: StepRecord[];
+  video?: VideoRecordResult;
+  error?: string;
+  dev: RunDevTelemetry;
+}

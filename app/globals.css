@@ -1,0 +1,58 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --font-sans: var(--font-dm-sans), var(--font-noto-bengali), system-ui, sans-serif;
+  --font-display: var(--font-bricolage), var(--font-noto-bengali), system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, monospace;
+  --color-canvas: #0B0C0E;
+  --color-surface: #121418;
+  --color-surface-raised: #171A20;
+  --color-line: #232730;
+  --color-line-subtle: #1A1D24;
+  --color-ink: #F2F3F5;
+  --color-ink-muted: #939AA8;
+  --color-ink-dim: #666D7A;
+  --color-accent: #E5A93C;
+  --color-accent-hover: #EEB854;
+}
+
+@layer base {
+  html,
+  body {
+    height: 100%;
+    background-color: #0B0C0E;
+    color: #F2F3F5;
+  }
+
+  * {
+    border-color: #232730;
+  }
+}
+
+.font-bengali-aware {
+  font-family: var(--font-dm-sans), var(--font-noto-bengali), system-ui, sans-serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle dark scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #272B35;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #353B48;
+}
