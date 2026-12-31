@@ -8,11 +8,13 @@ import {
   Copy,
   Loader2,
   Minus,
+  Terminal,
   X,
   XCircle,
 } from 'lucide-react';
 import { formatBytes, formatDurationMs, formatSeconds } from '@/lib/format';
 import type { ChatRunItem, StepStatus } from '@/lib/types';
+import BloodshotTestSection from './BloodshotTestSection';
 
 interface DevPanelProps {
   run: ChatRunItem | null;
@@ -101,6 +103,16 @@ function StepStatusIcon({ status }: { status: StepStatus }) {
 
 export default function DevPanel({ run, onClose }: DevPanelProps) {
   const [tab, setTab] = useState<DevTab>('overview');
+  const [showBloodshot, setShowBloodshot] = useState(false);
+  const [bloodshotRunTrigger, setBloodshotRunTrigger] = useState(0);
+  const [bloodshotRunning, setBloodshotRunning] = useState(false);
+
+  const handleOpenBloodshotTest = () => {
+    setShowBloodshot(true);
+    if (!bloodshotRunning) {
+      setBloodshotRunTrigger((prev) => prev + 1);
+    }
+  };
 
   const tabs: { id: DevTab; label: string }[] = [
     { id: 'overview', label: 'Steps' },
@@ -115,31 +127,52 @@ export default function DevPanel({ run, onClose }: DevPanelProps) {
       className="flex h-full w-full flex-col border-l border-[#1D2028] bg-[#101216]"
     >
       {/* Header */}
-      <div className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-[#1D2028] px-4">
+      <div className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-[#1D2028] px-4">
         <div className="min-w-0">
           <h2 className="truncate text-sm font-semibold text-[#F2F3F5]">
             Developer Option
           </h2>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close Developer Option"
-          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#939AA8] transition-colors hover:bg-[#1A1E26] hover:text-[#F2F3F5]"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleOpenBloodshotTest}
+            className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              showBloodshot
+                ? 'border-[#E5A93C]/60 bg-[#E5A93C]/20 text-[#F5C563]'
+                : 'border-[#262B36] bg-[#171A20] text-[#CBD0DA] hover:bg-[#1E222B] hover:text-[#F2F3F5]'
+            }`}
+          >
+            {bloodshotRunning ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E5A93C]" />
+            ) : (
+              <Terminal className="h-3.5 w-3.5" />
+            )}
+            <span>Bloodshot Test</span>
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close Developer Option"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#939AA8] transition-colors hover:bg-[#1A1E26] hover:text-[#F2F3F5]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       {/* Tabs */}
       <div className="flex shrink-0 items-center gap-1 border-b border-[#1D2028] px-3 py-2">
         {tabs.map((item) => {
-          const active = tab === item.id;
+          const active = !showBloodshot && tab === item.id;
           return (
             <button
               key={item.id}
               type="button"
-              onClick={() => setTab(item.id)}
+              onClick={() => {
+                setShowBloodshot(false);
+                setTab(item.id);
+              }}
               className={`min-h-[34px] flex-1 rounded-lg px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 active
                   ? 'bg-[#1D2129] text-[#F2F3F5]'
@@ -154,6 +187,14 @@ export default function DevPanel({ run, onClose }: DevPanelProps) {
 
       {/* Body */}
       <div className="flex-1 overflow-y-auto px-4 py-4">
+        <div className={showBloodshot ? 'block' : 'hidden'}>
+          <BloodshotTestSection
+            runTrigger={bloodshotRunTrigger}
+            onRunningChange={setBloodshotRunning}
+          />
+        </div>
+
+        <div className={showBloodshot ? 'hidden' : 'block'}>
         {!run ? (
           <p className="py-10 text-center text-xs text-[#666D7A]">
             Send a script to inspect timings, prompts, raw AI responses, frame checks, and recording telemetry.
@@ -520,6 +561,7 @@ export default function DevPanel({ run, onClose }: DevPanelProps) {
             )}
           </div>
         )}
+        </div>
       </div>
     </aside>
   );
