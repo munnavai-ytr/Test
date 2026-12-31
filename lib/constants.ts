@@ -23,7 +23,6 @@ export const CANVAS_WIDTH = 720;
 export const CANVAS_HEIGHT = 1280;
 
 export const GEMINI_API_TIMEOUT_MS = 300_000; // 300 seconds
-export const STORAGE_API_KEY = 'svt_gemini_api_key';
 export const STORAGE_MODEL_ID = 'svt_selected_model_id';
 export const STORAGE_SKILLS = 'svt_saved_skills';
 export const MAX_SKILL_CHARS = 100_000;

@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { AlertCircle, Check, KeyRound, Loader2, RefreshCw, Search, X } from 'lucide-react';
+import { AlertCircle, Check, Loader2, RefreshCw, Search, X } from 'lucide-react';
 import type { GeminiModelEntry } from '@/lib/types';
 
 interface ModelSheetModalProps {
@@ -13,9 +13,7 @@ interface ModelSheetModalProps {
   models: GeminiModelEntry[];
   loading: boolean;
   error: string | null;
-  hasApiKey: boolean;
   onRetry: () => void;
-  onOpenApiKey: () => void;
 }
 
 export default function ModelSheetModal({
@@ -26,9 +24,7 @@ export default function ModelSheetModal({
   models,
   loading,
   error,
-  hasApiKey,
   onRetry,
-  onOpenApiKey,
 }: ModelSheetModalProps) {
   const [query, setQuery] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
@@ -97,13 +93,11 @@ export default function ModelSheetModal({
                   Select Model
                 </h2>
                 <p className="text-xs text-[#939AA8] tabular-nums">
-                  {!hasApiKey
-                    ? 'Save an API key to load models'
-                    : loading
-                      ? 'Loading models from ai.models.list()…'
-                      : error
-                        ? 'Could not load models'
-                        : `${filteredModels.length} of ${models.length} models`}
+                  {loading
+                    ? 'Loading available models…'
+                    : error
+                      ? 'Could not load models'
+                      : `${filteredModels.length} of ${models.length} models`}
                 </p>
               </div>
               <button
@@ -117,52 +111,33 @@ export default function ModelSheetModal({
             </div>
 
             {/* Search bar */}
-            {hasApiKey && (
-              <div className="border-b border-[#1D2028] px-4 py-3 sm:px-5">
-                <div className="relative flex items-center">
-                  <Search className="pointer-events-none absolute left-3 h-4 w-4 text-[#666D7A]" />
-                  <input
-                    ref={inputRef}
-                    type="text"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    placeholder="Search models by display name or id…"
-                    className="h-11 w-full rounded-xl border border-[#232730] bg-[#0B0C0E] pl-9 pr-10 text-sm text-[#F2F3F5] placeholder-[#666D7A] focus-visible:border-[#E5A93C] focus-visible:outline-none"
-                  />
-                  {query && (
-                    <button
-                      type="button"
-                      onClick={() => setQuery('')}
-                      aria-label="Clear search"
-                      className="absolute right-2 flex h-8 w-8 items-center justify-center rounded-lg text-[#939AA8] hover:text-[#F2F3F5]"
-                    >
-                      <X className="h-4 w-4" />
-                    </button>
-                  )}
-                </div>
+            <div className="border-b border-[#1D2028] px-4 py-3 sm:px-5">
+              <div className="relative flex items-center">
+                <Search className="pointer-events-none absolute left-3 h-4 w-4 text-[#666D7A]" />
+                <input
+                  ref={inputRef}
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Search models by display name or id…"
+                  className="h-11 w-full rounded-xl border border-[#232730] bg-[#0B0C0E] pl-9 pr-10 text-sm text-[#F2F3F5] placeholder-[#666D7A] focus-visible:border-[#E5A93C] focus-visible:outline-none"
+                />
+                {query && (
+                  <button
+                    type="button"
+                    onClick={() => setQuery('')}
+                    aria-label="Clear search"
+                    className="absolute right-2 flex h-8 w-8 items-center justify-center rounded-lg text-[#939AA8] hover:text-[#F2F3F5]"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                )}
               </div>
-            )}
+            </div>
 
             {/* List */}
             <div className="flex-1 overflow-y-auto overscroll-contain pb-6">
-              {!hasApiKey ? (
-                <div className="flex flex-col items-center justify-center gap-3 px-6 py-14 text-center">
-                  <KeyRound className="h-6 w-6 text-[#E5A93C]" />
-                  <p className="max-w-sm text-sm text-[#CBD0DA]">
-                    Add your Gemini API key first to load every model available to your key.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onOpenApiKey();
-                    }}
-                    className="mt-1 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#E5A93C] px-4 text-sm font-medium text-[#0B0C0E] transition-colors hover:bg-[#EEB854]"
-                  >
-                    <span>Open API Key</span>
-                  </button>
-                </div>
-              ) : loading ? (
+              {loading ? (
                 <div className="flex flex-col items-center justify-center gap-3 px-6 py-16 text-sm text-[#939AA8]">
                   <Loader2 className="h-5 w-5 animate-spin text-[#E5A93C]" />
                   <span>Loading all available models…</span>
@@ -173,32 +148,19 @@ export default function ModelSheetModal({
                   <p className="max-w-md whitespace-pre-wrap break-words text-sm text-[#F2F3F5]">
                     {error}
                   </p>
-                  <div className="mt-1 flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={onRetry}
-                      className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#2B303C] bg-[#171A20] px-4 text-sm font-medium text-[#F2F3F5] transition-colors hover:bg-[#1E222B]"
-                    >
-                      <RefreshCw className="h-4 w-4" />
-                      <span>Retry</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        onOpenApiKey();
-                      }}
-                      className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#2B303C] bg-[#171A20] px-4 text-sm font-medium text-[#CBD0DA] transition-colors hover:bg-[#1E222B]"
-                    >
-                      <KeyRound className="h-4 w-4" />
-                      <span>API Key</span>
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={onRetry}
+                    className="mt-1 inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#2B303C] bg-[#171A20] px-4 text-sm font-medium text-[#F2F3F5] transition-colors hover:bg-[#1E222B]"
+                  >
+                    <RefreshCw className="h-4 w-4" />
+                    <span>Retry</span>
+                  </button>
                 </div>
               ) : filteredModels.length === 0 ? (
                 <div className="px-6 py-14 text-center text-sm text-[#939AA8]">
                   {models.length === 0
-                    ? 'No models were returned for this API key.'
+                    ? 'No models were returned by the server.'
                     : `No models match “${query}”.`}
                 </div>
               ) : (

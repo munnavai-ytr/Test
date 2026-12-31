@@ -6,7 +6,6 @@ import {
   ArrowUp,
   Code2,
   Cpu,
-  KeyRound,
   SlidersHorizontal,
   Wand2,
   X,
@@ -17,12 +16,11 @@ import {
   LEMO_LICENSE_URL,
   LEMO_REPO_URL,
   MAX_RETRIES,
-  STORAGE_API_KEY,
   STORAGE_MODEL_ID,
 } from '@/lib/constants';
 import { generateCanvasCodeClient } from '@/lib/code-client';
 import { formatBytes, formatVideoFormat } from '@/lib/format';
-import { listAllGeminiModels, maskApiKey } from '@/lib/gemini-client';
+import { maskApiKey } from '@/lib/gemini-utils';
 import { buildSandboxedSrcDoc, detectStaticIssues } from '@/lib/iframe-harness';
 import { generateShotPlanClient } from '@/lib/plan-client';
 import {
@@ -45,7 +43,6 @@ import type {
   StylesListResponse,
   VideoRecordResult,
 } from '@/lib/types';
-import ApiKeySheet from './ApiKeySheet';
 import DevPanel from './DevPanel';
 import ModelSheetModal from './ModelSheetModal';
 import RunMessageCard from './RunMessageCard';
@@ -98,7 +95,6 @@ export default function StyleVideoTester() {
   const [selectedStyle, setSelectedStyle] = useState<StyleEntry | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
-  const [apiKeySheetOpen, setApiKeySheetOpen] = useState(false);
   const [skillMakerOpen, setSkillMakerOpen] = useState(false);
   const [devOpen, setDevOpen] = useState(false);
   const [focusSkillTabTrigger, setFocusSkillTabTrigger] = useState(0);
@@ -106,8 +102,7 @@ export default function StyleVideoTester() {
   const [skillMakerTelemetry, setSkillMakerTelemetry] =
     useState<SkillMakerTelemetry | null>(null);
 
-  // BYOK state (stored exclusively in browser localStorage)
-  const [apiKey, setApiKey] = useState('');
+  // Server-loaded Gemini models state
   const [models, setModels] = useState<GeminiModelEntry[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
@@ -153,20 +148,20 @@ export default function StyleVideoTester() {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const blobUrlsRef = useRef<string[]>([]);
 
-  const fetchModelsForKey = useCallback(async (key: string) => {
-    const trimmed = key.trim();
-    if (!trimmed) {
-      setModels([]);
-      setModelsError(null);
-      setSelectedModelId('');
-      return;
-    }
-
+  const fetchModels = useCallback(async () => {
     setModelsLoading(true);
     setModelsError(null);
 
     try {
-      const list = await listAllGeminiModels(trimmed);
+      const res = await fetch('/api/models', { cache: 'no-store' });
+      const data = (await res.json()) as {
+        models?: GeminiModelEntry[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to load models (${res.status}).`);
+      }
+      const list = Array.isArray(data.models) ? data.models : [];
       setModels(list);
 
       let storedModel = '';
@@ -191,8 +186,8 @@ export default function StyleVideoTester() {
     } catch (err) {
       const msg =
         err instanceof Error
-          ? maskApiKey(err.message, trimmed)
-          : 'Failed to load models. Check the API Key button.';
+          ? maskApiKey(err.message)
+          : 'Failed to load models from the server.';
       setModels([]);
       setModelsError(msg);
       setSelectedModelId('');
@@ -201,18 +196,15 @@ export default function StyleVideoTester() {
     }
   }, []);
 
-  // Hydrate API key & selected model from localStorage on mount
+  // Hydrate saved skills & selected model from localStorage and load server models on mount
   useEffect(() => {
     let cancelled = false;
     const timer = window.setTimeout(() => {
       if (cancelled) return;
-      let savedKey = '';
       let savedModel = '';
       try {
-        savedKey = window.localStorage.getItem(STORAGE_API_KEY) ?? '';
         savedModel = window.localStorage.getItem(STORAGE_MODEL_ID) ?? '';
       } catch {
-        savedKey = '';
         savedModel = '';
       }
 
@@ -220,17 +212,13 @@ export default function StyleVideoTester() {
         setSelectedModelId(savedModel);
       }
       setSavedSkills(loadSavedSkills());
-      if (savedKey.trim()) {
-        const clean = savedKey.trim();
-        setApiKey(clean);
-        void fetchModelsForKey(clean);
-      }
+      void fetchModels();
     }, 0);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [fetchModelsForKey]);
+  }, [fetchModels]);
 
   const mySkillEntries = useMemo(
     () => savedSkills.map(skillToStyleEntry),
@@ -258,39 +246,6 @@ export default function StyleVideoTester() {
 
   const handleUseSkill = useCallback((skill: SavedSkill) => {
     setSelectedStyle(skillToStyleEntry(skill));
-  }, []);
-
-  const handleSaveApiKey = useCallback(
-    (newKey: string) => {
-      const trimmed = newKey.trim();
-      try {
-        window.localStorage.setItem(STORAGE_API_KEY, trimmed);
-      } catch {
-        // ignore storage quota errors
-      }
-      setApiKey(trimmed);
-      setSelectedModelId('');
-      try {
-        window.localStorage.removeItem(STORAGE_MODEL_ID);
-      } catch {
-        // ignore
-      }
-      void fetchModelsForKey(trimmed);
-    },
-    [fetchModelsForKey]
-  );
-
-  const handleRemoveApiKey = useCallback(() => {
-    try {
-      window.localStorage.removeItem(STORAGE_API_KEY);
-      window.localStorage.removeItem(STORAGE_MODEL_ID);
-    } catch {
-      // ignore
-    }
-    setApiKey('');
-    setModels([]);
-    setModelsError(null);
-    setSelectedModelId('');
   }, []);
 
   const handleSelectModel = useCallback((model: GeminiModelEntry) => {
@@ -351,8 +306,8 @@ export default function StyleVideoTester() {
   );
 
   const appendDevError = useCallback(
-    (runId: string, errMessage: string, keyForMask?: string) => {
-      const safeMsg = maskApiKey(errMessage, keyForMask);
+    (runId: string, errMessage: string) => {
+      const safeMsg = maskApiKey(errMessage);
       updateRun(runId, (run) => ({
         ...run,
         dev: {
@@ -519,8 +474,8 @@ export default function StyleVideoTester() {
 
   const handleOpenModelSheet = () => {
     setModelSheetOpen(true);
-    if (apiKey && models.length === 0 && !modelsLoading) {
-      void fetchModelsForKey(apiKey);
+    if (models.length === 0 && !modelsLoading) {
+      void fetchModels();
     }
   };
 
@@ -767,16 +722,9 @@ export default function StyleVideoTester() {
   const handleSend = async () => {
     if (isGenerating) return;
 
-    // Without a key, Send opens the API Key sheet
-    if (!apiKey) {
-      setApiKeySheetOpen(true);
-      return;
-    }
-
     const trimmedScript = script.trim();
     if (!trimmedScript || !selectedStyle || !selectedModel) return;
 
-    const currentKey = apiKey;
     const modelId = selectedModel.id;
     const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const style = selectedStyle;
@@ -823,7 +771,7 @@ export default function StyleVideoTester() {
             durationMs: Math.round(performance.now() - docStart),
             error: msg,
           });
-          appendDevError(runId, msg, currentKey);
+          appendDevError(runId, msg);
           throw new Error(msg);
         }
         styleMdContent = matchedSkill.content;
@@ -867,7 +815,7 @@ export default function StyleVideoTester() {
             durationMs: Math.round(performance.now() - docStart),
             error: msg,
           });
-          appendDevError(runId, msg, currentKey);
+          appendDevError(runId, msg);
           throw new Error(msg);
         }
         styleMdContent = docData.content;
@@ -888,10 +836,9 @@ export default function StyleVideoTester() {
         });
       }
 
-      // 3. Plan (direct browser call with BYOK key)
+      // 3. Plan (server route)
       updateStep(runId, 'plan', { status: 'running' });
       const planResult = await generateShotPlanClient({
-        apiKey: currentKey,
         modelId,
         script: trimmedScript,
         style: {
@@ -917,15 +864,14 @@ export default function StyleVideoTester() {
 
       if (!planResult.ok || !planResult.data?.plan) {
         const msg = maskApiKey(
-          planResult.error || 'Plan generation failed.',
-          currentKey
+          planResult.error || 'Plan generation failed.'
         );
         updateStep(runId, 'plan', {
           status: 'fail',
           durationMs: planResult.durationMs,
           error: msg,
         });
-        appendDevError(runId, msg, currentKey);
+        appendDevError(runId, msg);
         throw new Error(msg);
       }
 
@@ -936,10 +882,9 @@ export default function StyleVideoTester() {
         detail: `${plan.shots.length} shots · ${plan.totalDurationSec.toFixed(1)}s${plan.uses3D ? ' · 3D' : ''}`,
       });
 
-      // 4. Code (direct browser call with BYOK key)
+      // 4. Code (server route)
       updateStep(runId, 'code', { status: 'running' });
       const codeResult = await generateCanvasCodeClient({
-        apiKey: currentKey,
         modelId,
         script: trimmedScript,
         style: {
@@ -965,15 +910,14 @@ export default function StyleVideoTester() {
 
       if (!codeResult.ok || !codeResult.data?.html) {
         const msg = maskApiKey(
-          codeResult.error || 'Code generation failed.',
-          currentKey
+          codeResult.error || 'Code generation failed.'
         );
         updateStep(runId, 'code', {
           status: 'fail',
           durationMs: codeResult.durationMs,
           error: msg,
         });
-        appendDevError(runId, msg, currentKey);
+        appendDevError(runId, msg);
         throw new Error(msg);
       }
 
@@ -1007,14 +951,14 @@ export default function StyleVideoTester() {
         });
         updateStep(runId, 'retry', { status: 'skipped', detail: 'not needed' });
       } else {
-        const initialFailMsg = maskApiKey(lastCheck.errors.join(' | '), currentKey);
+        const initialFailMsg = maskApiKey(lastCheck.errors.join(' | '));
         updateStep(runId, 'check', {
           status: 'fail',
           durationMs: lastCheck.durationMs,
           detail: `${lastCheck.errors.length} issue(s)`,
           error: initialFailMsg,
         });
-        appendDevError(runId, `Check (initial): ${initialFailMsg}`, currentKey);
+        appendDevError(runId, `Check (initial): ${initialFailMsg}`);
 
         const retryStart = performance.now();
         while (!lastCheck.ok && currentAttempt < MAX_RETRIES) {
@@ -1027,7 +971,6 @@ export default function StyleVideoTester() {
           });
 
           const retryResult = await generateCanvasCodeClient({
-            apiKey: currentKey,
             modelId,
             script: trimmedScript,
             style: {
@@ -1044,8 +987,7 @@ export default function StyleVideoTester() {
 
           if (!retryResult.ok || !retryResult.data?.html) {
             const retryErr = maskApiKey(
-              retryResult.error || `Retry ${currentAttempt} code generation failed.`,
-              currentKey
+              retryResult.error || `Retry ${currentAttempt} code generation failed.`
             );
             updateRun(runId, (r) => ({
               ...r,
@@ -1065,7 +1007,7 @@ export default function StyleVideoTester() {
                 ],
               },
             }));
-            appendDevError(runId, `Retry ${currentAttempt}: ${retryErr}`, currentKey);
+            appendDevError(runId, `Retry ${currentAttempt}: ${retryErr}`);
             updateStep(runId, 'retry', {
               status: 'fail',
               durationMs: Math.round(performance.now() - retryStart),
@@ -1107,8 +1049,7 @@ export default function StyleVideoTester() {
           if (!retryCheck.ok) {
             appendDevError(
               runId,
-              `Check (retry ${currentAttempt}): ${retryCheck.errors.join(' | ')}`,
-              currentKey
+              `Check (retry ${currentAttempt}): ${retryCheck.errors.join(' | ')}`
             );
           }
         }
@@ -1121,8 +1062,7 @@ export default function StyleVideoTester() {
           });
         } else {
           const finalErr = maskApiKey(
-            lastCheck.errors.join('\n') || 'Verification failed after maximum retries.',
-            currentKey
+            lastCheck.errors.join('\n') || 'Verification failed after maximum retries.'
           );
           updateStep(runId, 'retry', {
             status: 'fail',
@@ -1160,10 +1100,9 @@ export default function StyleVideoTester() {
       }));
     } catch (err) {
       const msg = maskApiKey(
-        err instanceof Error ? err.message : String(err),
-        currentKey
+        err instanceof Error ? err.message : String(err)
       );
-      appendDevError(runId, msg, currentKey);
+      appendDevError(runId, msg);
       updateRun(runId, (r) => ({
         ...r,
         status: 'failed',
@@ -1195,9 +1134,11 @@ export default function StyleVideoTester() {
   const activeRun =
     runs.find((r) => r.id === activeRunId) ?? runs[runs.length - 1] ?? null;
 
-  // Without a key, Send remains clickable so it opens the API Key sheet.
-  // With a key saved, Send stays disabled until a model, style, and script are set.
-  const canSend = !isGenerating && (!apiKey || (script.trim().length > 0 && Boolean(selectedStyle) && Boolean(selectedModel)));
+  const canSend =
+    !isGenerating &&
+    script.trim().length > 0 &&
+    Boolean(selectedStyle) &&
+    Boolean(selectedModel);
 
   const handleTextareaChange = (val: string) => {
     setScript(val);
@@ -1254,18 +1195,6 @@ export default function StyleVideoTester() {
             >
               <Wand2 className="h-3.5 w-3.5 text-[#E5A93C]" />
               <span>Skill Maker</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setApiKeySheetOpen(true)}
-              className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C] ${
-                apiKey
-                  ? 'border-[#232730] bg-[#121418] text-[#CBD0DA] hover:bg-[#171A20] hover:text-[#F2F3F5]'
-                  : 'border-[#E5A93C]/45 bg-[#E5A93C]/10 text-[#E5A93C] hover:bg-[#E5A93C]/20'
-              }`}
-            >
-              <KeyRound className={`h-3.5 w-3.5 ${apiKey ? 'text-[#E5A93C]' : ''}`} />
-              <span>API Key</span>
             </button>
             <button
               type="button"
@@ -1469,17 +1398,15 @@ export default function StyleVideoTester() {
         )}
       </AnimatePresence>
 
-      {/* Skill Maker modal (rendered before key/model sheets so they open above it) */}
+      {/* Skill Maker modal (rendered before model sheet so it opens above it) */}
       <SkillMakerModal
         open={skillMakerOpen}
         onClose={() => setSkillMakerOpen(false)}
-        apiKey={apiKey}
         selectedModel={selectedModel}
         savedSkills={savedSkills}
         onSaveSkill={handleSaveSkill}
         onDeleteSkill={handleDeleteSkill}
         onUseSkill={handleUseSkill}
-        onOpenApiKey={() => setApiKeySheetOpen(true)}
         onOpenModelPicker={handleOpenModelSheet}
         onTelemetryUpdate={setSkillMakerTelemetry}
         onOpenDevPanel={() => {
@@ -1487,15 +1414,6 @@ export default function StyleVideoTester() {
           setDevOpen(true);
           setFocusSkillTabTrigger((prev) => prev + 1);
         }}
-      />
-
-      {/* API Key mobile sheet */}
-      <ApiKeySheet
-        open={apiKeySheetOpen}
-        onClose={() => setApiKeySheetOpen(false)}
-        savedKey={apiKey}
-        onSaveKey={handleSaveApiKey}
-        onRemoveKey={handleRemoveApiKey}
       />
 
       {/* Searchable Model Picker sheet */}
@@ -1507,9 +1425,7 @@ export default function StyleVideoTester() {
         models={models}
         loading={modelsLoading}
         error={modelsError}
-        hasApiKey={Boolean(apiKey)}
-        onRetry={() => void fetchModelsForKey(apiKey)}
-        onOpenApiKey={() => setApiKeySheetOpen(true)}
+        onRetry={() => void fetchModels()}
       />
 
       {/* Select Style searchable bottom sheet */}

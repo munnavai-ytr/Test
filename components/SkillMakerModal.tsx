@@ -8,7 +8,6 @@ import {
   Cpu,
   Download,
   Film,
-  KeyRound,
   Loader2,
   Plus,
   Trash2,
@@ -19,7 +18,7 @@ import {
 } from 'lucide-react';
 import { MAX_SKILL_CHARS } from '@/lib/constants';
 import { formatBytes } from '@/lib/format';
-import { maskApiKey } from '@/lib/gemini-client';
+import { maskApiKey } from '@/lib/gemini-utils';
 import {
   analyzeReferenceVideoClient,
   mergeAnalysesIntoSkillMdClient,
@@ -38,13 +37,11 @@ import type {
 interface SkillMakerModalProps {
   open: boolean;
   onClose: () => void;
-  apiKey: string;
   selectedModel: GeminiModelEntry | null;
   savedSkills: SavedSkill[];
   onSaveSkill: (skill: SavedSkill) => { ok: boolean; error?: string };
   onDeleteSkill: (id: string) => void;
   onUseSkill: (skill: SavedSkill) => void;
-  onOpenApiKey: () => void;
   onOpenModelPicker: () => void;
   onTelemetryUpdate: (telemetry: SkillMakerTelemetry) => void;
   onOpenDevPanel: () => void;
@@ -73,13 +70,11 @@ function makeVideoLog(item: PickedFileItem): SkillMakerVideoLog {
 export default function SkillMakerModal({
   open,
   onClose,
-  apiKey,
   selectedModel,
   savedSkills,
   onSaveSkill,
   onDeleteSkill,
   onUseSkill,
-  onOpenApiKey,
   onOpenModelPicker,
   onTelemetryUpdate,
   onOpenDevPanel,
@@ -137,10 +132,6 @@ export default function SkillMakerModal({
   const handleMakeSkill = async () => {
     if (isRunning) return;
 
-    if (!apiKey.trim()) {
-      onOpenApiKey();
-      return;
-    }
     if (!selectedModel) {
       onOpenModelPicker();
       return;
@@ -153,7 +144,6 @@ export default function SkillMakerModal({
     const runStart = Date.now();
     const runId = `sm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const modelId = selectedModel.id;
-    const currentKey = apiKey.trim();
 
     let currentLogs: SkillMakerVideoLog[] = pickedFiles.map(makeVideoLog);
     let currentTelemetry: SkillMakerTelemetry = {
@@ -185,7 +175,7 @@ export default function SkillMakerModal({
     };
 
     const pushError = (msg: string) => {
-      const safe = maskApiKey(msg, currentKey);
+      const safe = maskApiKey(msg);
       updateTelemetry((prev) => ({
         ...prev,
         errors: prev.errors.includes(safe) ? prev.errors : [...prev.errors, safe],
@@ -214,7 +204,6 @@ export default function SkillMakerModal({
           patchVideo(item.id, { uploadStatus: 'uploading' });
 
           const uploaded = await uploadVideoAndWaitActive({
-            apiKey: currentKey,
             file: item.file,
             mimeType,
             onStatus: (st, fileState, uri, name) => {
@@ -263,7 +252,6 @@ export default function SkillMakerModal({
           patchVideo(item.id, { analysisStatus: 'running' });
 
           const analysisRes = await analyzeReferenceVideoClient({
-            apiKey: currentKey,
             modelId,
             fileName: item.file.name,
             uploadedFile: uploaded,
@@ -288,8 +276,7 @@ export default function SkillMakerModal({
           });
         } catch (videoErr) {
           const msg = maskApiKey(
-            videoErr instanceof Error ? videoErr.message : String(videoErr),
-            currentKey
+            videoErr instanceof Error ? videoErr.message : String(videoErr)
           );
           const failedLog = currentLogs.find((v) => v.id === item.id);
           patchVideo(item.id, {
@@ -322,7 +309,6 @@ export default function SkillMakerModal({
       }));
 
       const merged = await mergeAnalysesIntoSkillMdClient({
-        apiKey: currentKey,
         modelId,
         desiredName: skillNameInput.trim() || undefined,
         analyses,
@@ -371,8 +357,7 @@ export default function SkillMakerModal({
       }));
     } catch (err) {
       const msg = maskApiKey(
-        err instanceof Error ? err.message : String(err),
-        currentKey
+        err instanceof Error ? err.message : String(err)
       );
       setRunError(msg);
       setStatusNote('');
@@ -432,7 +417,7 @@ export default function SkillMakerModal({
                 </h2>
                 <p className="text-xs text-[#8E95A2]">
                   Turn reference videos into a reusable{' '}
-                  <code className="font-mono text-[#CBD0DA]">skill.md</code> in your browser
+                  <code className="font-mono text-[#CBD0DA]">skill.md</code>
                 </p>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
@@ -459,35 +444,18 @@ export default function SkillMakerModal({
 
             {/* Scrollable content */}
             <div className="flex-1 space-y-5 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5">
-              {/* API key / Model warning row */}
-              {(!apiKey || !selectedModel) && (
+              {/* Model selection prompt */}
+              {!selectedModel && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-950/20 px-3 py-2.5 text-xs text-amber-200">
-                  <span>
-                    {!apiKey
-                      ? 'Save your Gemini API key first (calls run directly from this browser).'
-                      : 'Select a Gemini model to analyze your videos.'}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    {!apiKey ? (
-                      <button
-                        type="button"
-                        onClick={onOpenApiKey}
-                        className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#E5A93C]/50 bg-[#E5A93C]/15 px-2.5 font-medium text-[#F5C563]"
-                      >
-                        <KeyRound className="h-3.5 w-3.5" />
-                        <span>API Key</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={onOpenModelPicker}
-                        className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#E5A93C]/50 bg-[#E5A93C]/15 px-2.5 font-medium text-[#F5C563]"
-                      >
-                        <Cpu className="h-3.5 w-3.5" />
-                        <span>Select Model</span>
-                      </button>
-                    )}
-                  </div>
+                  <span>Select a Gemini model to analyze your videos.</span>
+                  <button
+                    type="button"
+                    onClick={onOpenModelPicker}
+                    className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#E5A93C]/50 bg-[#E5A93C]/15 px-2.5 font-medium text-[#F5C563]"
+                  >
+                    <Cpu className="h-3.5 w-3.5" />
+                    <span>Select Model</span>
+                  </button>
                 </div>
               )}
 
