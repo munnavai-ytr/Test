@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowUp,
@@ -8,6 +8,7 @@ import {
   Cpu,
   KeyRound,
   SlidersHorizontal,
+  Wand2,
   X,
 } from 'lucide-react';
 import {
@@ -24,10 +25,18 @@ import { formatBytes, formatVideoFormat } from '@/lib/format';
 import { listAllGeminiModels, maskApiKey } from '@/lib/gemini-client';
 import { buildSandboxedSrcDoc, detectStaticIssues } from '@/lib/iframe-harness';
 import { generateShotPlanClient } from '@/lib/plan-client';
+import {
+  deleteSavedSkill,
+  loadSavedSkills,
+  saveSkillToStorage,
+  skillToStyleEntry,
+} from '@/lib/skills-storage';
 import type {
   ChatRunItem,
   FrameCheckResult,
   GeminiModelEntry,
+  SavedSkill,
+  SkillMakerTelemetry,
   StepKey,
   StepRecord,
   StyleCategoryGroup,
@@ -40,6 +49,7 @@ import ApiKeySheet from './ApiKeySheet';
 import DevPanel from './DevPanel';
 import ModelSheetModal from './ModelSheetModal';
 import RunMessageCard from './RunMessageCard';
+import SkillMakerModal from './SkillMakerModal';
 import StyleSheetModal from './StyleSheetModal';
 
 function createInitialSteps(): StepRecord[] {
@@ -89,7 +99,12 @@ export default function StyleVideoTester() {
   const [sheetOpen, setSheetOpen] = useState(false);
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
   const [apiKeySheetOpen, setApiKeySheetOpen] = useState(false);
+  const [skillMakerOpen, setSkillMakerOpen] = useState(false);
   const [devOpen, setDevOpen] = useState(false);
+  const [focusSkillTabTrigger, setFocusSkillTabTrigger] = useState(0);
+  const [savedSkills, setSavedSkills] = useState<SavedSkill[]>([]);
+  const [skillMakerTelemetry, setSkillMakerTelemetry] =
+    useState<SkillMakerTelemetry | null>(null);
 
   // BYOK state (stored exclusively in browser localStorage)
   const [apiKey, setApiKey] = useState('');
@@ -204,6 +219,7 @@ export default function StyleVideoTester() {
       if (savedModel) {
         setSelectedModelId(savedModel);
       }
+      setSavedSkills(loadSavedSkills());
       if (savedKey.trim()) {
         const clean = savedKey.trim();
         setApiKey(clean);
@@ -215,6 +231,34 @@ export default function StyleVideoTester() {
       window.clearTimeout(timer);
     };
   }, [fetchModelsForKey]);
+
+  const mySkillEntries = useMemo(
+    () => savedSkills.map(skillToStyleEntry),
+    [savedSkills]
+  );
+
+  const handleSaveSkill = useCallback((skill: SavedSkill) => {
+    const result = saveSkillToStorage(skill);
+    setSavedSkills(result.skills);
+    if (!result.ok) {
+      return { ok: false, error: result.error };
+    }
+    return { ok: true };
+  }, []);
+
+  const handleDeleteSkill = useCallback((id: string) => {
+    const result = deleteSavedSkill(id);
+    if (result.ok) {
+      setSavedSkills(result.skills);
+      setSelectedStyle((prev) =>
+        prev?.isCustomSkill && prev.skillId === id ? null : prev
+      );
+    }
+  }, []);
+
+  const handleUseSkill = useCallback((skill: SavedSkill) => {
+    setSelectedStyle(skillToStyleEntry(skill));
+  }, []);
 
   const handleSaveApiKey = useCallback(
     (newKey: string) => {
@@ -761,47 +805,88 @@ export default function StyleVideoTester() {
     }
 
     try {
-      // 1. Style list (server route)
-      const listStart = performance.now();
-      updateStep(runId, 'style_list', { status: 'running' });
-      const listData = await loadStyles(false);
-      updateStep(runId, 'style_list', {
-        status: 'pass',
-        durationMs: Math.round(performance.now() - listStart),
-        detail: `${listData.totalCount} styles${listData.cached ? ' · cached' : ''}`,
-      });
+      let styleMdContent = '';
 
-      // 2. STYLE.md load (server route)
-      const docStart = performance.now();
-      updateStep(runId, 'style_md', { status: 'running' });
-      const docRes = await fetch(`/api/styles/${encodeURIComponent(style.folder)}`);
-      const docData = (await docRes.json()) as StyleDocResponse & { error?: string };
-      if (!docRes.ok) {
-        const msg =
-          docData.error || `Failed to load ${style.folder}/STYLE.md (${docRes.status}).`;
-        updateStep(runId, 'style_md', {
-          status: 'fail',
-          durationMs: Math.round(performance.now() - docStart),
-          error: msg,
+      if (style.isCustomSkill) {
+        // Use saved skill.md directly in place of STYLE.md
+        updateStep(runId, 'style_list', {
+          status: 'skipped',
+          detail: 'My Skills',
         });
-        appendDevError(runId, msg, currentKey);
-        throw new Error(msg);
+        const docStart = performance.now();
+        updateStep(runId, 'style_md', { status: 'running' });
+        const matchedSkill = savedSkills.find((s) => s.id === style.skillId);
+        if (!matchedSkill) {
+          const msg = `Saved skill "${style.nameEn}" could not be found in localStorage.`;
+          updateStep(runId, 'style_md', {
+            status: 'fail',
+            durationMs: Math.round(performance.now() - docStart),
+            error: msg,
+          });
+          appendDevError(runId, msg, currentKey);
+          throw new Error(msg);
+        }
+        styleMdContent = matchedSkill.content;
+        const sizeBytes = new Blob([styleMdContent]).size;
+        updateRun(runId, (r) => ({
+          ...r,
+          dev: {
+            ...r.dev,
+            styleFileName: `${matchedSkill.name} (skill.md)`,
+            styleFileSizeBytes: sizeBytes,
+            styleSourceUrl: 'localStorage',
+            styleCached: true,
+          },
+        }));
+        updateStep(runId, 'style_md', {
+          status: 'pass',
+          durationMs: Math.round(performance.now() - docStart),
+          detail: `skill.md · ${formatBytes(sizeBytes)} · local`,
+        });
+      } else {
+        // 1. Style list (server route)
+        const listStart = performance.now();
+        updateStep(runId, 'style_list', { status: 'running' });
+        const listData = await loadStyles(false);
+        updateStep(runId, 'style_list', {
+          status: 'pass',
+          durationMs: Math.round(performance.now() - listStart),
+          detail: `${listData.totalCount} styles${listData.cached ? ' · cached' : ''}`,
+        });
+
+        // 2. STYLE.md load (server route)
+        const docStart = performance.now();
+        updateStep(runId, 'style_md', { status: 'running' });
+        const docRes = await fetch(`/api/styles/${encodeURIComponent(style.folder)}`);
+        const docData = (await docRes.json()) as StyleDocResponse & { error?: string };
+        if (!docRes.ok) {
+          const msg =
+            docData.error || `Failed to load ${style.folder}/STYLE.md (${docRes.status}).`;
+          updateStep(runId, 'style_md', {
+            status: 'fail',
+            durationMs: Math.round(performance.now() - docStart),
+            error: msg,
+          });
+          appendDevError(runId, msg, currentKey);
+          throw new Error(msg);
+        }
+        styleMdContent = docData.content;
+        updateRun(runId, (r) => ({
+          ...r,
+          dev: {
+            ...r.dev,
+            styleFileName: docData.fileName,
+            styleFileSizeBytes: docData.sizeBytes,
+            styleSourceUrl: docData.sourceUrl,
+            styleCached: docData.cached,
+          },
+        }));
+        updateStep(runId, 'style_md', {
+          status: 'pass',
+          durationMs: Math.round(performance.now() - docStart),
+          detail: `${formatBytes(docData.sizeBytes)}${docData.cached ? ' · cached' : ''}`,
+        });
       }
-      updateRun(runId, (r) => ({
-        ...r,
-        dev: {
-          ...r.dev,
-          styleFileName: docData.fileName,
-          styleFileSizeBytes: docData.sizeBytes,
-          styleSourceUrl: docData.sourceUrl,
-          styleCached: docData.cached,
-        },
-      }));
-      updateStep(runId, 'style_md', {
-        status: 'pass',
-        durationMs: Math.round(performance.now() - docStart),
-        detail: `${formatBytes(docData.sizeBytes)}${docData.cached ? ' · cached' : ''}`,
-      });
 
       // 3. Plan (direct browser call with BYOK key)
       updateStep(runId, 'plan', { status: 'running' });
@@ -814,7 +899,7 @@ export default function StyleVideoTester() {
           folder: style.folder,
           category: style.category,
         },
-        styleMd: docData.content,
+        styleMd: styleMdContent,
       });
 
       updateRun(runId, (r) => ({
@@ -862,7 +947,7 @@ export default function StyleVideoTester() {
           folder: style.folder,
           category: style.category,
         },
-        styleMd: docData.content,
+        styleMd: styleMdContent,
         plan,
       });
 
@@ -950,7 +1035,7 @@ export default function StyleVideoTester() {
               folder: style.folder,
               category: style.category,
             },
-            styleMd: docData.content,
+            styleMd: styleMdContent,
             plan,
             isRetry: true,
             previousCode: currentHtml,
@@ -1158,10 +1243,18 @@ export default function StyleVideoTester() {
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Header (single compact row, <= 52px) */}
         <header className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-[#1D2028] bg-[#0B0C0E]/95 px-4 backdrop-blur-sm sm:px-6">
-          <h1 className="font-display text-base font-semibold tracking-tight text-[#F2F3F5] whitespace-nowrap shrink-0">
+          <h1 className="truncate font-display text-base font-semibold tracking-tight text-[#F2F3F5]">
             Style Video Tester
           </h1>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSkillMakerOpen(true)}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#232730] bg-[#121418] px-2.5 text-xs font-medium text-[#CBD0DA] transition-colors hover:bg-[#171A20] hover:text-[#F2F3F5] whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C]"
+            >
+              <Wand2 className="h-3.5 w-3.5 text-[#E5A93C]" />
+              <span>Skill Maker</span>
+            </button>
             <button
               type="button"
               onClick={() => setApiKeySheetOpen(true)}
@@ -1185,7 +1278,7 @@ export default function StyleVideoTester() {
               }`}
             >
               <Code2 className="h-3.5 w-3.5" />
-              <span>Developer</span>
+              <span className="hidden sm:inline">Developer</span>
             </button>
           </div>
         </header>
@@ -1334,7 +1427,12 @@ export default function StyleVideoTester() {
             className="hidden h-full shrink-0 overflow-hidden lg:block"
           >
             <div className="h-full w-[440px]">
-              <DevPanel run={activeRun} onClose={() => setDevOpen(false)} />
+              <DevPanel
+                run={activeRun}
+                skillMakerTelemetry={skillMakerTelemetry}
+                focusSkillTabTrigger={focusSkillTabTrigger}
+                onClose={() => setDevOpen(false)}
+              />
             </div>
           </motion.div>
         )}
@@ -1360,11 +1458,36 @@ export default function StyleVideoTester() {
               transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
               className="relative z-10 h-full w-full max-w-md"
             >
-              <DevPanel run={activeRun} onClose={() => setDevOpen(false)} />
+              <DevPanel
+                run={activeRun}
+                skillMakerTelemetry={skillMakerTelemetry}
+                focusSkillTabTrigger={focusSkillTabTrigger}
+                onClose={() => setDevOpen(false)}
+              />
             </motion.div>
           </div>
         )}
       </AnimatePresence>
+
+      {/* Skill Maker modal (rendered before key/model sheets so they open above it) */}
+      <SkillMakerModal
+        open={skillMakerOpen}
+        onClose={() => setSkillMakerOpen(false)}
+        apiKey={apiKey}
+        selectedModel={selectedModel}
+        savedSkills={savedSkills}
+        onSaveSkill={handleSaveSkill}
+        onDeleteSkill={handleDeleteSkill}
+        onUseSkill={handleUseSkill}
+        onOpenApiKey={() => setApiKeySheetOpen(true)}
+        onOpenModelPicker={handleOpenModelSheet}
+        onTelemetryUpdate={setSkillMakerTelemetry}
+        onOpenDevPanel={() => {
+          setSkillMakerOpen(false);
+          setDevOpen(true);
+          setFocusSkillTabTrigger((prev) => prev + 1);
+        }}
+      />
 
       {/* API Key mobile sheet */}
       <ApiKeySheet
@@ -1395,6 +1518,7 @@ export default function StyleVideoTester() {
         onClose={() => setSheetOpen(false)}
         onSelect={(s) => setSelectedStyle(s)}
         selectedFolder={selectedStyle?.folder}
+        mySkills={mySkillEntries}
         categories={categories}
         totalCount={totalStyles}
         loading={stylesLoading}

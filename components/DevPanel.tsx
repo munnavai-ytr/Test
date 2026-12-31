@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -13,15 +13,17 @@ import {
   XCircle,
 } from 'lucide-react';
 import { formatBytes, formatDurationMs, formatSeconds } from '@/lib/format';
-import type { ChatRunItem, StepStatus } from '@/lib/types';
+import type { ChatRunItem, SkillMakerTelemetry, StepStatus } from '@/lib/types';
 import BloodshotTestSection from './BloodshotTestSection';
 
 interface DevPanelProps {
   run: ChatRunItem | null;
+  skillMakerTelemetry?: SkillMakerTelemetry | null;
+  focusSkillTabTrigger?: number;
   onClose: () => void;
 }
 
-type DevTab = 'overview' | 'plan' | 'code' | 'frames';
+type DevTab = 'overview' | 'plan' | 'code' | 'frames' | 'skill';
 
 function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false);
@@ -101,11 +103,31 @@ function StepStatusIcon({ status }: { status: StepStatus }) {
   return <Minus className="h-4 w-4 shrink-0 text-[#525866]" />;
 }
 
-export default function DevPanel({ run, onClose }: DevPanelProps) {
+export default function DevPanel({
+  run,
+  skillMakerTelemetry = null,
+  focusSkillTabTrigger = 0,
+  onClose,
+}: DevPanelProps) {
   const [tab, setTab] = useState<DevTab>('overview');
   const [showBloodshot, setShowBloodshot] = useState(false);
   const [bloodshotRunTrigger, setBloodshotRunTrigger] = useState(0);
   const [bloodshotRunning, setBloodshotRunning] = useState(false);
+  const lastFocusSkillRef = useRef(0);
+
+  useEffect(() => {
+    if (
+      focusSkillTabTrigger > 0 &&
+      focusSkillTabTrigger !== lastFocusSkillRef.current
+    ) {
+      lastFocusSkillRef.current = focusSkillTabTrigger;
+      const t = window.setTimeout(() => {
+        setShowBloodshot(false);
+        setTab('skill');
+      }, 0);
+      return () => window.clearTimeout(t);
+    }
+  }, [focusSkillTabTrigger]);
 
   const handleOpenBloodshotTest = () => {
     setShowBloodshot(true);
@@ -119,6 +141,7 @@ export default function DevPanel({ run, onClose }: DevPanelProps) {
     { id: 'plan', label: 'Plan' },
     { id: 'code', label: 'Code' },
     { id: 'frames', label: 'Frames' },
+    { id: 'skill', label: 'Skill' },
   ];
 
   return (
@@ -195,7 +218,191 @@ export default function DevPanel({ run, onClose }: DevPanelProps) {
         </div>
 
         <div className={showBloodshot ? 'hidden' : 'block'}>
-        {!run ? (
+        {tab === 'skill' ? (
+          !skillMakerTelemetry ? (
+            <p className="py-10 text-center text-xs text-[#666D7A]">
+              Run Skill Maker to inspect video uploads, frame counts, analysis outputs, storage status, and errors.
+            </p>
+          ) : (
+            <div className="space-y-4">
+              <dl className="divide-y divide-[#1A1D24] border-y border-[#1A1D24] text-xs">
+                <div className="flex items-center justify-between gap-3 py-2">
+                  <dt className="text-[#8E95A2]">Status</dt>
+                  <dd
+                    className={`font-medium capitalize ${
+                      skillMakerTelemetry.status === 'complete'
+                        ? 'text-emerald-400'
+                        : skillMakerTelemetry.status === 'failed'
+                          ? 'text-rose-400'
+                          : 'text-[#E5A93C]'
+                    }`}
+                  >
+                    {skillMakerTelemetry.status}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-3 py-2">
+                  <dt className="text-[#8E95A2]">Model ID</dt>
+                  <dd className="truncate font-mono text-[#F2F3F5]">
+                    {skillMakerTelemetry.modelId}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-3 py-2">
+                  <dt className="text-[#8E95A2]">Videos</dt>
+                  <dd className="font-mono text-[#F2F3F5] tabular-nums">
+                    {skillMakerTelemetry.videos.length}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-3 py-2">
+                  <dt className="text-[#8E95A2]">Merge status</dt>
+                  <dd className="font-mono text-[#F2F3F5] capitalize">
+                    {skillMakerTelemetry.mergeStatus}
+                    {skillMakerTelemetry.mergeApiMethod
+                      ? ` · ${skillMakerTelemetry.mergeApiMethod}`
+                      : ''}
+                  </dd>
+                </div>
+                {skillMakerTelemetry.finalCharCount !== undefined && (
+                  <div className="flex items-center justify-between gap-3 py-2">
+                    <dt className="text-[#8E95A2]">skill.md size</dt>
+                    <dd className="font-mono text-[#F2F3F5] tabular-nums">
+                      {skillMakerTelemetry.finalCharCount.toLocaleString()} chars
+                    </dd>
+                  </div>
+                )}
+                {skillMakerTelemetry.savedToStorage !== undefined && (
+                  <div className="flex items-center justify-between gap-3 py-2">
+                    <dt className="text-[#8E95A2]">localStorage</dt>
+                    <dd
+                      className={
+                        skillMakerTelemetry.savedToStorage
+                          ? 'font-medium text-emerald-400'
+                          : 'font-medium text-amber-300'
+                      }
+                    >
+                      {skillMakerTelemetry.savedToStorage ? 'Saved' : 'Not saved (full/error)'}
+                    </dd>
+                  </div>
+                )}
+                {skillMakerTelemetry.durationMs !== undefined && (
+                  <div className="flex items-center justify-between gap-3 py-2">
+                    <dt className="text-[#8E95A2]">Total time</dt>
+                    <dd className="font-mono text-[#F2F3F5] tabular-nums">
+                      {formatDurationMs(skillMakerTelemetry.durationMs)}
+                    </dd>
+                  </div>
+                )}
+              </dl>
+
+              {skillMakerTelemetry.storageError && (
+                <pre className="whitespace-pre-wrap break-words rounded-xl border border-amber-500/35 bg-amber-950/25 p-3 font-mono text-[11px] text-amber-200">
+                  {skillMakerTelemetry.storageError}
+                </pre>
+              )}
+
+              {/* Per-video upload, frame count & analysis logs */}
+              <div className="space-y-3">
+                <h3 className="text-xs font-semibold text-[#CBD0DA]">
+                  Reference Videos ({skillMakerTelemetry.videos.length})
+                </h3>
+                {skillMakerTelemetry.videos.map((v, idx) => (
+                  <div
+                    key={v.id}
+                    className="space-y-2.5 rounded-xl border border-[#232730] bg-[#14171D] p-3 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-semibold text-[#F2F3F5]">
+                        {idx + 1}. {v.fileName}
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] text-[#939AA8] tabular-nums">
+                        {formatBytes(v.sizeBytes)}
+                        {v.durationSec ? ` · ${v.durationSec.toFixed(2)}s` : ''}
+                      </span>
+                    </div>
+                    <dl className="divide-y divide-[#1E222B] text-[11px]">
+                      <div className="flex items-center justify-between gap-2 py-1">
+                        <dt className="text-[#8E95A2]">Upload status</dt>
+                        <dd
+                          className={`font-mono ${
+                            v.uploadStatus === 'active'
+                              ? 'text-emerald-400'
+                              : v.uploadStatus === 'failed'
+                                ? 'text-rose-400'
+                                : 'text-[#E5A93C]'
+                          }`}
+                        >
+                          {v.uploadStatus.toUpperCase()}
+                          {v.fileState && v.fileState !== v.uploadStatus.toUpperCase()
+                            ? ` (${v.fileState})`
+                            : ''}
+                        </dd>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 py-1">
+                        <dt className="text-[#8E95A2]">Frames extracted</dt>
+                        <dd className="font-mono text-[#F2F3F5] tabular-nums">
+                          {v.frameCount} ({v.burstCount} bursts · {v.frameExtractStatus})
+                        </dd>
+                      </div>
+                      {v.burstTimestamps.length > 0 && (
+                        <div className="flex items-center justify-between gap-2 py-1">
+                          <dt className="text-[#8E95A2]">Burst points</dt>
+                          <dd className="truncate font-mono text-[#CBD0DA] tabular-nums">
+                            {v.burstTimestamps.map((t) => `${t.toFixed(2)}s`).join(', ')}
+                          </dd>
+                        </div>
+                      )}
+                      <div className="flex items-center justify-between gap-2 py-1">
+                        <dt className="text-[#8E95A2]">Analysis</dt>
+                        <dd className="font-mono text-[#F2F3F5]">
+                          {v.analysisStatus}
+                          {v.apiMethod ? ` · ${v.apiMethod}` : ''}
+                        </dd>
+                      </div>
+                    </dl>
+                    {v.error && (
+                      <pre className="whitespace-pre-wrap break-words rounded-lg border border-rose-500/30 bg-rose-950/25 p-2 font-mono text-[11px] text-rose-200">
+                        {v.error}
+                      </pre>
+                    )}
+                    {v.analysisOutput && (
+                      <CodeBlock
+                        title="Analysis Output"
+                        text={v.analysisOutput}
+                        maxHeightClass="max-h-56"
+                      />
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {skillMakerTelemetry.mergeOutput && (
+                <CodeBlock
+                  title="Merged skill.md Output"
+                  text={skillMakerTelemetry.mergeOutput}
+                  maxHeightClass="max-h-72"
+                />
+              )}
+
+              {skillMakerTelemetry.errors.length > 0 && (
+                <div>
+                  <h3 className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-rose-300">
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    <span>Errors ({skillMakerTelemetry.errors.length})</span>
+                  </h3>
+                  <div className="space-y-2">
+                    {skillMakerTelemetry.errors.map((errMsg, idx) => (
+                      <pre
+                        key={idx}
+                        className="whitespace-pre-wrap break-words rounded-xl border border-rose-500/30 bg-rose-950/25 p-3 font-mono text-[11px] leading-relaxed text-rose-200"
+                      >
+                        {errMsg}
+                      </pre>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )
+        ) : !run ? (
           <p className="py-10 text-center text-xs text-[#666D7A]">
             Send a script to inspect timings, prompts, raw AI responses, frame checks, and recording telemetry.
           </p>

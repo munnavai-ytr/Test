@@ -8,6 +8,8 @@ export interface StyleEntry {
   disabled: boolean;
   disabledReason?: string;
   styleMdPath: string;
+  isCustomSkill?: boolean;
+  skillId?: string;
 }
 
 export interface StyleCategoryGroup {
@@ -198,4 +200,51 @@ export interface ChatRunItem {
   video?: VideoRecordResult;
   error?: string;
   dev: RunDevTelemetry;
+}
+
+export interface SavedSkill {
+  id: string;
+  name: string;
+  content: string;
+  createdAt: string;
+  modelId: string;
+  sourceVideoNames: string[];
+  charCount: number;
+}
+
+export interface SkillMakerVideoLog {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  durationSec?: number;
+  uploadStatus: 'pending' | 'uploading' | 'processing' | 'active' | 'failed';
+  uploadedFileUri?: string;
+  uploadedFileName?: string;
+  fileState?: string;
+  frameExtractStatus: 'pending' | 'extracting' | 'done' | 'failed';
+  frameCount: number;
+  burstCount: number;
+  burstTimestamps: number[];
+  analysisStatus: 'pending' | 'running' | 'done' | 'failed';
+  apiMethod?: GeminiApiMethod;
+  analysisOutput?: string;
+  error?: string;
+}
+
+export interface SkillMakerTelemetry {
+  id: string;
+  startedAt: string;
+  status: 'running' | 'complete' | 'failed';
+  modelId: string;
+  videos: SkillMakerVideoLog[];
+  mergeStatus: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+  mergeApiMethod?: GeminiApiMethod;
+  mergeOutput?: string;
+  savedToStorage?: boolean;
+  storageError?: string;
+  finalSkillName?: string;
+  finalCharCount?: number;
+  errors: string[];
+  durationMs?: number;
 }

@@ -10,6 +10,7 @@ interface StyleSheetModalProps {
   onClose: () => void;
   onSelect: (style: StyleEntry) => void;
   selectedFolder?: string;
+  mySkills?: StyleEntry[];
   categories: StyleCategoryGroup[];
   totalCount: number;
   loading: boolean;
@@ -22,6 +23,7 @@ export default function StyleSheetModal({
   onClose,
   onSelect,
   selectedFolder,
+  mySkills = [],
   categories,
   totalCount,
   loading,
@@ -67,9 +69,23 @@ export default function StyleSheetModal({
       .filter((group) => group.styles.length > 0);
   }, [categories, query]);
 
+  const filteredMySkills = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return mySkills;
+    if ('my skills'.includes(q)) return mySkills;
+    return mySkills.filter(
+      (s) =>
+        s.nameEn.toLowerCase().includes(q) ||
+        s.formerly.toLowerCase().includes(q) ||
+        s.folder.toLowerCase().includes(q)
+    );
+  }, [mySkills, query]);
+
   const visibleCount = useMemo(
-    () => filteredGroups.reduce((acc, g) => acc + g.styles.length, 0),
-    [filteredGroups]
+    () =>
+      filteredMySkills.length +
+      filteredGroups.reduce((acc, g) => acc + g.styles.length, 0),
+    [filteredGroups, filteredMySkills]
   );
 
   return (
@@ -113,9 +129,9 @@ export default function StyleSheetModal({
                 <p className="text-xs text-[#939AA8] tabular-nums">
                   {loading
                     ? 'Loading Lemo-Opuscar index…'
-                    : error
+                    : error && mySkills.length === 0
                       ? 'Could not load style list'
-                      : `${visibleCount} of ${totalCount} styles`}
+                      : `${visibleCount} of ${totalCount + mySkills.length} styles`}
                 </p>
               </div>
               <button
@@ -155,12 +171,12 @@ export default function StyleSheetModal({
 
             {/* List */}
             <div className="flex-1 overflow-y-auto overscroll-contain pb-6">
-              {loading ? (
+              {loading && filteredMySkills.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-3 px-6 py-16 text-sm text-[#939AA8]">
                   <Loader2 className="h-5 w-5 animate-spin text-[#E5A93C]" />
                   <span>Fetching styles from GitHub…</span>
                 </div>
-              ) : error ? (
+              ) : error && filteredMySkills.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-3 px-6 py-14 text-center">
                   <AlertCircle className="h-6 w-6 text-rose-400" />
                   <p className="max-w-md text-sm text-[#F2F3F5]">{error}</p>
@@ -173,12 +189,54 @@ export default function StyleSheetModal({
                     <span>Retry</span>
                   </button>
                 </div>
-              ) : filteredGroups.length === 0 ? (
+              ) : filteredMySkills.length === 0 && filteredGroups.length === 0 ? (
                 <div className="px-6 py-14 text-center text-sm text-[#939AA8]">
                   No styles match “{query}”.
                 </div>
               ) : (
                 <div className="divide-y divide-[#1D2028]">
+                  {filteredMySkills.length > 0 && (
+                    <section key="my-skills">
+                      <h3 className="sticky top-0 z-10 border-b border-[#1A1D24] bg-[#121418]/95 px-4 py-2 text-xs font-semibold text-[#E5A93C] backdrop-blur-sm sm:px-5">
+                        My Skills
+                      </h3>
+                      <div className="divide-y divide-[#1A1D24]/70">
+                        {filteredMySkills.map((style) => {
+                          const isSelected = selectedFolder === style.folder;
+                          return (
+                            <button
+                              key={style.folder}
+                              type="button"
+                              onClick={() => {
+                                onSelect(style);
+                                onClose();
+                              }}
+                              className={`flex min-h-[56px] w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors sm:px-5 ${
+                                isSelected
+                                  ? 'bg-[#E5A93C]/10'
+                                  : 'hover:bg-[#171A20] active:bg-[#1D2129]'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <span className="block truncate text-sm font-medium text-[#F2F3F5]">
+                                  {style.nameEn}
+                                </span>
+                                <span className="mt-0.5 block font-mono text-[11px] text-[#8E95A2]">
+                                  Saved skill.md
+                                </span>
+                              </div>
+                              <div className="flex h-6 w-6 shrink-0 items-center justify-center">
+                                {isSelected && (
+                                  <Check className="h-4 w-4 text-[#E5A93C]" />
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
+
                   {filteredGroups.map((group) => (
                     <section key={group.category}>
                       <h3 className="sticky top-0 z-10 border-b border-[#1A1D24] bg-[#121418]/95 px-4 py-2 text-xs font-semibold text-[#939AA8] backdrop-blur-sm sm:px-5">
