@@ -55,12 +55,14 @@ interface StoredVideo {
 
 const INSTALLER_URL = 'https://anoma.ly/release/bloodshot/cli/stable/install';
 
+const TOTAL_TIMEOUT_MS = 280_000;
+
 const TIMEOUTS = {
   environment: 20_000,
   installDownload: 60_000,
-  installRun: 180_000,
+  installRun: 150_000,
   version: 20_000,
-  demo: 300_000,
+  demo: 240_000,
   verify: 10_000,
 } as const;
 
@@ -135,6 +137,7 @@ function runCommandStreaming(options: {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   timeoutMs: number;
+  timeoutMessage?: string;
   abortSignal?: AbortSignal;
   onLog: (stream: 'stdout' | 'stderr', text: string) => void;
 }): Promise<ExecResult> {
@@ -216,7 +219,8 @@ function runCommandStreaming(options: {
       timedOut = true;
       options.onLog(
         'stderr',
-        `\n[timeout] Command exceeded ${Math.round(options.timeoutMs / 1000)}s and was terminated.\n`
+        options.timeoutMessage ??
+          `\n[timeout] Command exceeded ${Math.round(options.timeoutMs / 1000)}s and was terminated.\n`
       );
       killChild();
     }, options.timeoutMs);
@@ -335,6 +339,7 @@ export async function runBloodshotRuntimeTest(
   globalState.__bloodshotRunning = true;
   const runId = crypto.randomUUID();
   const totalStart = Date.now();
+  const totalDeadline = totalStart + TOTAL_TIMEOUT_MS;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodshot-test-'));
   const installDir = path.join(tmpDir, 'bin');
   const dataHome = path.join(tmpDir, 'data');
@@ -344,6 +349,10 @@ export async function runBloodshotRuntimeTest(
   const outputMp4 = path.join(workDir, 'out.mp4');
 
   let keepTempDir = false;
+
+  const getRemainingMs = () => Math.max(0, totalDeadline - Date.now());
+  const makeTotalTimeoutMsg = () =>
+    `Bloodshot test exceeded the ${TOTAL_TIMEOUT_MS / 1000}s total time limit and was stopped.`;
 
   const failRun = (
     error: string,
@@ -470,12 +479,16 @@ for t in curl jq tar openssl; do
 done
 `.trim();
 
+    const envRemaining = getRemainingMs();
+    const envStepTimeout = Math.min(TIMEOUTS.environment, envRemaining);
+    const envUsesTotalCap = envRemaining <= TIMEOUTS.environment;
+
     emit({
       type: 'step_start',
       step: 'environment',
       label: 'Environment check',
       command: 'probe OS, arch, CPU flags, glibc, RAM, disk, Vulkan/GPU, ffmpeg',
-      timeoutMs: TIMEOUTS.environment,
+      timeoutMs: envStepTimeout,
     });
 
     const envRes = await runCommandStreaming({
@@ -483,7 +496,10 @@ done
       args: ['-c', envScript, '--', tmpDir],
       displayCommand: 'environment probe (uname, /proc/cpuinfo, ldd, free, df, Vulkan/GPU, ffmpeg)',
       cwd: tmpDir,
-      timeoutMs: TIMEOUTS.environment,
+      timeoutMs: Math.max(1, envStepTimeout),
+      timeoutMessage: envUsesTotalCap
+        ? `\n[timeout] ${makeTotalTimeoutMsg()}\n`
+        : undefined,
       abortSignal,
       onLog: (stream, text) => emit({ type: 'step_log', step: 'environment', stream, text }),
     });
@@ -492,7 +508,9 @@ done
 
     if (envRes.exitCode !== 0 || envRes.timedOut || envRes.aborted) {
       const errMsg = envRes.timedOut
-        ? `Environment probe timed out after ${TIMEOUTS.environment / 1000}s.`
+        ? envUsesTotalCap || getRemainingMs() === 0
+          ? makeTotalTimeoutMsg()
+          : `Environment probe timed out after ${Math.round(envStepTimeout / 1000)}s.`
         : envRes.spawnError || `Environment probe exited with code ${envRes.exitCode}.`;
       emit({
         type: 'step_end',
@@ -521,13 +539,30 @@ done
 
     // STEP 2: Install Bloodshot into private writable temp folder using official installer
     const installDisplayCmd = `curl -fsSL ${INSTALLER_URL} -o install.sh && BLOODSHOT_INSTALL_DIR="${installDir}" XDG_DATA_HOME="${dataHome}" sh install.sh`;
+    const dlRemaining = getRemainingMs();
     emit({
       type: 'step_start',
       step: 'install',
       label: 'Install Bloodshot',
       command: installDisplayCmd,
-      timeoutMs: TIMEOUTS.installDownload + TIMEOUTS.installRun,
+      timeoutMs: Math.min(TIMEOUTS.installDownload + TIMEOUTS.installRun, dlRemaining),
     });
+
+    if (dlRemaining <= 0) {
+      const errMsg = makeTotalTimeoutMsg();
+      emit({
+        type: 'step_end',
+        step: 'install',
+        status: 'fail',
+        durationMs: 0,
+        command: installDisplayCmd,
+        exitCode: null,
+        timedOut: true,
+        error: errMsg,
+      });
+      failRun(errMsg, installDisplayCmd, null);
+      return;
+    }
 
     emit({
       type: 'step_log',
@@ -535,6 +570,9 @@ done
       stream: 'info',
       text: `Install folder: ${installDir}\nData folder: ${dataHome}\nDownloading ${INSTALLER_URL}\n`,
     });
+
+    const dlStepTimeout = Math.min(TIMEOUTS.installDownload, dlRemaining);
+    const dlUsesTotalCap = dlRemaining <= TIMEOUTS.installDownload;
 
     const dlRes = await runCommandStreaming({
       cmd: 'curl',
@@ -547,14 +585,17 @@ done
         '--connect-timeout',
         '15',
         '--max-time',
-        '55',
+        String(Math.max(1, Math.min(55, Math.floor(dlStepTimeout / 1000)))),
         INSTALLER_URL,
         '-o',
         installerPath,
       ],
       displayCommand: `curl -fsSL ${INSTALLER_URL} -o ${installerPath}`,
       cwd: tmpDir,
-      timeoutMs: TIMEOUTS.installDownload,
+      timeoutMs: dlStepTimeout,
+      timeoutMessage: dlUsesTotalCap
+        ? `\n[timeout] ${makeTotalTimeoutMsg()}\n`
+        : undefined,
       abortSignal,
       onLog: (stream, text) => emit({ type: 'step_log', step: 'install', stream, text }),
     });
@@ -566,7 +607,9 @@ done
         missing.push('curl executable');
       }
       const errMsg = dlRes.timedOut
-        ? `Downloading Bloodshot installer timed out after ${TIMEOUTS.installDownload / 1000}s.`
+        ? dlUsesTotalCap || getRemainingMs() === 0
+          ? makeTotalTimeoutMsg()
+          : `Downloading Bloodshot installer timed out after ${Math.round(dlStepTimeout / 1000)}s.`
         : combined || `Download failed with exit code ${dlRes.exitCode}.`;
       emit({
         type: 'step_end',
@@ -582,6 +625,26 @@ done
       failRun(errMsg, dlRes.command, dlRes.exitCode, missing);
       return;
     }
+
+    const instRemaining = getRemainingMs();
+    if (instRemaining <= 0) {
+      const errMsg = makeTotalTimeoutMsg();
+      emit({
+        type: 'step_end',
+        step: 'install',
+        status: 'fail',
+        durationMs: dlRes.durationMs,
+        command: installDisplayCmd,
+        exitCode: null,
+        timedOut: true,
+        error: errMsg,
+      });
+      failRun(errMsg, installDisplayCmd, null);
+      return;
+    }
+
+    const instStepTimeout = Math.min(TIMEOUTS.installRun, instRemaining);
+    const instUsesTotalCap = instRemaining <= TIMEOUTS.installRun;
 
     emit({
       type: 'step_log',
@@ -604,7 +667,10 @@ done
       displayCommand: `BLOODSHOT_INSTALL_DIR="${installDir}" XDG_DATA_HOME="${dataHome}" HOME="${homeDir}" sh install.sh`,
       cwd: tmpDir,
       env: installEnv,
-      timeoutMs: TIMEOUTS.installRun,
+      timeoutMs: instStepTimeout,
+      timeoutMessage: instUsesTotalCap
+        ? `\n[timeout] ${makeTotalTimeoutMsg()}\n`
+        : undefined,
       abortSignal,
       onLog: (stream, text) => emit({ type: 'step_log', step: 'install', stream, text }),
     });
@@ -633,7 +699,9 @@ done
         }
       }
       const errMsg = instRes.timedOut
-        ? `Bloodshot installation timed out after ${TIMEOUTS.installRun / 1000}s.`
+        ? instUsesTotalCap || getRemainingMs() === 0
+          ? makeTotalTimeoutMsg()
+          : `Bloodshot installation timed out after ${Math.round(instStepTimeout / 1000)}s.`
         : combined || `Installer exited with code ${instRes.exitCode}.`;
       emit({
         type: 'step_end',
@@ -661,13 +729,30 @@ done
 
     // STEP 3: Run bloodshot version, then BLOODSHOT_TRACE=cpu bloodshot demo copper_relay -o out.mp4
     const runDisplayCmd = `bloodshot version && BLOODSHOT_TRACE=cpu bloodshot demo copper_relay -o out.mp4`;
+    const verRemaining = getRemainingMs();
     emit({
       type: 'step_start',
       step: 'run',
       label: 'Run Bloodshot',
       command: runDisplayCmd,
-      timeoutMs: TIMEOUTS.version + TIMEOUTS.demo,
+      timeoutMs: Math.min(TIMEOUTS.version + TIMEOUTS.demo, verRemaining),
     });
+
+    if (verRemaining <= 0) {
+      const errMsg = makeTotalTimeoutMsg();
+      emit({
+        type: 'step_end',
+        step: 'run',
+        status: 'fail',
+        durationMs: 0,
+        command: runDisplayCmd,
+        exitCode: null,
+        timedOut: true,
+        error: errMsg,
+      });
+      failRun(errMsg, runDisplayCmd, null);
+      return;
+    }
 
     const runEnv: NodeJS.ProcessEnv = {
       ...installEnv,
@@ -690,13 +775,19 @@ done
       text: `$ ${bloodshotBin} version\n`,
     });
 
+    const verStepTimeout = Math.min(TIMEOUTS.version, verRemaining);
+    const verUsesTotalCap = verRemaining <= TIMEOUTS.version;
+
     const verRes = await runCommandStreaming({
       cmd: bloodshotBin,
       args: ['version'],
       displayCommand: `${bloodshotBin} version`,
       cwd: workDir,
       env: runEnv,
-      timeoutMs: TIMEOUTS.version,
+      timeoutMs: verStepTimeout,
+      timeoutMessage: verUsesTotalCap
+        ? `\n[timeout] ${makeTotalTimeoutMsg()}\n`
+        : undefined,
       abortSignal,
       onLog: (stream, text) => emit({ type: 'step_log', step: 'run', stream, text }),
     });
@@ -705,7 +796,9 @@ done
       const combined = `${verRes.stderr}\n${verRes.stdout}\n${verRes.spawnError ?? ''}`.trim();
       const missing = detectFailureMissing(combined);
       const errMsg = verRes.timedOut
-        ? `bloodshot version timed out after ${TIMEOUTS.version / 1000}s.`
+        ? verUsesTotalCap || getRemainingMs() === 0
+          ? makeTotalTimeoutMsg()
+          : `bloodshot version timed out after ${Math.round(verStepTimeout / 1000)}s.`
         : combined || `bloodshot version exited with code ${verRes.exitCode}.`;
       emit({
         type: 'step_end',
@@ -722,6 +815,26 @@ done
       return;
     }
 
+    const demoRemaining = getRemainingMs();
+    if (demoRemaining <= 0) {
+      const errMsg = makeTotalTimeoutMsg();
+      emit({
+        type: 'step_end',
+        step: 'run',
+        status: 'fail',
+        durationMs: verRes.durationMs,
+        command: `BLOODSHOT_TRACE=cpu ${bloodshotBin} demo copper_relay -o out.mp4`,
+        exitCode: null,
+        timedOut: true,
+        error: errMsg,
+      });
+      failRun(errMsg, `BLOODSHOT_TRACE=cpu ${bloodshotBin} demo copper_relay -o out.mp4`, null);
+      return;
+    }
+
+    const demoStepTimeout = Math.min(TIMEOUTS.demo, demoRemaining);
+    const demoUsesTotalCap = demoRemaining <= TIMEOUTS.demo;
+
     emit({
       type: 'step_log',
       step: 'run',
@@ -736,7 +849,10 @@ done
       displayCommand: `BLOODSHOT_TRACE=cpu ${bloodshotBin} demo copper_relay -o out.mp4`,
       cwd: workDir,
       env: runEnv,
-      timeoutMs: TIMEOUTS.demo,
+      timeoutMs: demoStepTimeout,
+      timeoutMessage: demoUsesTotalCap
+        ? `\n[timeout] ${makeTotalTimeoutMsg()}\n`
+        : undefined,
       abortSignal,
       onLog: (stream, text) => emit({ type: 'step_log', step: 'run', stream, text }),
     });
@@ -751,7 +867,9 @@ done
         }
       }
       const errMsg = demoRes.timedOut
-        ? `bloodshot demo copper_relay timed out after ${TIMEOUTS.demo / 1000}s.`
+        ? demoUsesTotalCap || getRemainingMs() === 0
+          ? makeTotalTimeoutMsg()
+          : `bloodshot demo copper_relay timed out after ${Math.round(demoStepTimeout / 1000)}s.`
         : combined || `bloodshot demo copper_relay exited with code ${demoRes.exitCode}.`;
       emit({
         type: 'step_end',
@@ -779,13 +897,30 @@ done
 
     // STEP 4: Verify MP4 output genuinely exists and has MP4 ftyp header
     const verifyStart = Date.now();
+    const verifyRemaining = getRemainingMs();
     emit({
       type: 'step_start',
       step: 'verify',
       label: 'Verify MP4 output',
       command: `stat & verify MP4 header: ${outputMp4}`,
-      timeoutMs: TIMEOUTS.verify,
+      timeoutMs: Math.min(TIMEOUTS.verify, verifyRemaining),
     });
+
+    if (verifyRemaining <= 0) {
+      const errMsg = makeTotalTimeoutMsg();
+      emit({
+        type: 'step_end',
+        step: 'verify',
+        status: 'fail',
+        durationMs: Date.now() - verifyStart,
+        command: 'check out.mp4',
+        exitCode: null,
+        timedOut: true,
+        error: errMsg,
+      });
+      failRun(errMsg, 'check out.mp4', null);
+      return;
+    }
 
     if (!fs.existsSync(outputMp4)) {
       const errMsg = `Bloodshot exited 0, but no output file was created at ${outputMp4}.`;
