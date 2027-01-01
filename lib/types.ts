@@ -212,8 +212,48 @@ export interface SavedSkill {
   charCount: number;
 }
 
+export type SkillMakerStageKey =
+  | 'validate'
+  | 'upload'
+  | 'processing'
+  | 'frames'
+  | 'analyze'
+  | 'analysis_validate'
+  | 'merge'
+  | 'skill_validate'
+  | 'save';
+
+export type SkillMakerStageStatus =
+  | 'pending'
+  | 'running'
+  | 'done'
+  | 'failed'
+  | 'skipped';
+
+export type SkillMakerErrorCategory =
+  | 'network'
+  | 'upload_interrupted'
+  | 'processing_failed'
+  | 'rate_limit'
+  | 'quota_exceeded'
+  | 'invalid_api_key'
+  | 'invalid_model'
+  | 'expired_file'
+  | 'empty_response'
+  | 'frame_extract_failed'
+  | 'validation_failed'
+  | 'merge_failed'
+  | 'storage_failed'
+  | 'auth'
+  | 'locked'
+  | 'unknown';
+
 export interface SkillMakerErrorDetail {
   step: string;
+  stage?: SkillMakerStageKey;
+  category?: SkillMakerErrorCategory;
+  retryable?: boolean;
+  userHint?: string;
   url?: string;
   status?: number;
   responseText?: string;
@@ -226,6 +266,7 @@ export interface SkillMakerVideoLog {
   mimeType: string;
   sizeBytes: number;
   durationSec?: number;
+  currentStage?: SkillMakerStageKey;
   uploadStatus: 'pending' | 'uploading' | 'processing' | 'active' | 'failed';
   uploadMethod?: 'ai.files.upload' | 'resumable-fetch-8mb';
   uploadProgressPct?: number;
@@ -238,6 +279,10 @@ export interface SkillMakerVideoLog {
   burstCount: number;
   burstTimestamps: number[];
   analysisStatus: 'pending' | 'running' | 'done' | 'failed';
+  analysisValidated?: boolean;
+  reusedUpload?: boolean;
+  reusedFrames?: boolean;
+  reusedAnalysis?: boolean;
   apiMethod?: GeminiApiMethod;
   analysisOutput?: string;
   error?: string;
@@ -246,11 +291,15 @@ export interface SkillMakerVideoLog {
 
 export interface SkillMakerTelemetry {
   id: string;
+  jobId?: string;
   startedAt: string;
   status: 'running' | 'complete' | 'failed';
   modelId: string;
+  resumedFromStage?: string;
+  reusedStages?: string[];
   videos: SkillMakerVideoLog[];
   mergeStatus: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+  mergeValidated?: boolean;
   mergeApiMethod?: GeminiApiMethod;
   mergeOutput?: string;
   savedToStorage?: boolean;

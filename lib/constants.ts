@@ -26,5 +26,6 @@ export const GEMINI_API_TIMEOUT_MS = 300_000; // 300 seconds
 export const STORAGE_MODEL_ID = 'svt_selected_model_id';
 export const STORAGE_SKILLS = 'svt_saved_skills';
 export const STORAGE_GEMINI_API_KEY = 'svt_gemini_api_key';
+export const SKILL_MAKER_DB_NAME = 'svt_skill_maker_db';
 export const MAX_SKILL_CHARS = 100_000;
 

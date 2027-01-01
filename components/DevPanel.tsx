@@ -252,10 +252,36 @@ export default function DevPanel({
                     {skillMakerTelemetry.videos.length}
                   </dd>
                 </div>
+                {skillMakerTelemetry.jobId && (
+                  <div className="flex items-center justify-between gap-3 py-2">
+                    <dt className="text-[#8E95A2]">Job ID</dt>
+                    <dd className="truncate font-mono text-[11px] text-[#CBD0DA]">
+                      {skillMakerTelemetry.jobId}
+                    </dd>
+                  </div>
+                )}
+                {skillMakerTelemetry.resumedFromStage && (
+                  <div className="flex items-center justify-between gap-3 py-2">
+                    <dt className="text-[#8E95A2]">Resumed from</dt>
+                    <dd className="truncate font-mono text-[11px] text-[#F5C563]">
+                      {skillMakerTelemetry.resumedFromStage}
+                    </dd>
+                  </div>
+                )}
+                {skillMakerTelemetry.reusedStages &&
+                  skillMakerTelemetry.reusedStages.length > 0 && (
+                    <div className="flex items-start justify-between gap-3 py-2">
+                      <dt className="shrink-0 text-[#8E95A2]">Reused</dt>
+                      <dd className="text-right font-mono text-[11px] text-emerald-400">
+                        {skillMakerTelemetry.reusedStages.join(', ')}
+                      </dd>
+                    </div>
+                  )}
                 <div className="flex items-center justify-between gap-3 py-2">
                   <dt className="text-[#8E95A2]">Merge status</dt>
                   <dd className="font-mono text-[#F2F3F5] capitalize">
                     {skillMakerTelemetry.mergeStatus}
+                    {skillMakerTelemetry.mergeValidated ? ' · validated' : ''}
                     {skillMakerTelemetry.mergeApiMethod
                       ? ` · ${skillMakerTelemetry.mergeApiMethod}`
                       : ''}
@@ -375,6 +401,7 @@ export default function DevPanel({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span>
                             <strong className="text-rose-300">Step:</strong> {v.errorDetail.step}
+                            {v.errorDetail.category ? ` (${v.errorDetail.category})` : ''}
                           </span>
                           {v.errorDetail.status !== undefined && (
                             <span className="rounded bg-rose-950/70 px-1.5 py-0.5 text-rose-300">

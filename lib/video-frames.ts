@@ -15,18 +15,27 @@ export interface VideoFrameExtractionResult {
   height: number;
   burstCount: number;
   burstTimestamps: number[];
+  skippedDuplicateCount: number;
   frames: ExtractedVideoFrame[];
 }
 
 const BURST_FRAMES_COUNT = 6;
 const BURST_STEP_SEC = 0.1;
-const MAX_FRAME_DIM = 640;
-const JPEG_QUALITY = 0.78;
+// Tuned for mobile RAM + Base64 upload efficiency while keeping text/palette/motion crisp
+const MAX_FRAME_DIM = 512;
+const JPEG_QUALITY = 0.72;
+const DUPLICATE_DIFF_THRESHOLD = 1.25;
 const METADATA_TIMEOUT_MS = 20_000;
 const SEEK_TIMEOUT_MS = 8_000;
 
 function formatTimestamp(sec: number): string {
   return `${Math.max(0, sec).toFixed(2)}s`;
+}
+
+function yieldToUi(): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, 0);
+  });
 }
 
 function waitForMetadata(video: HTMLVideoElement): Promise<void> {
@@ -120,9 +129,12 @@ function computeFrameDiff(a: Uint8ClampedArray, b: Uint8ClampedArray): number {
   if (len === 0) return 0;
   let sum = 0;
   let samples = 0;
-  // Step by 4 pixels (16 bytes) for speed on mobile devices
+  // Step by 4 pixels (16 bytes) for fast change detection on mobile CPUs
   for (let i = 0; i < len; i += 16) {
-    sum += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+    sum +=
+      Math.abs(a[i] - b[i]) +
+      Math.abs(a[i + 1] - b[i + 1]) +
+      Math.abs(a[i + 2] - b[i + 2]);
     samples += 3;
   }
   return samples > 0 ? sum / samples : 0;
@@ -139,16 +151,16 @@ function selectBurstTimestamps(
     return [0];
   }
 
-  // Decide how many burst points to capture based on clip length (2 to 5 bursts = 12 to 30 frames)
+  // Adaptive burst budget by duration (2..5 bursts = max 12..30 candidate frames before dedup)
   const targetBursts =
-    durationSec < 2.5 ? 2 : durationSec < 6 ? 3 : durationSec < 18 ? 4 : 5;
-  const minSeparation = Math.max(0.65, Math.min(2.5, durationSec / (targetBursts + 1.5)));
+    durationSec < 3 ? 2 : durationSec < 8 ? 3 : durationSec < 22 ? 4 : 5;
+  const minSeparation = Math.max(0.7, Math.min(3.5, durationSec / (targetBursts + 1.4)));
 
   const chosen: number[] = [];
 
-  // Always prefer big visual changes first
+  // Prioritize the largest visual transitions / scene cuts / motion spikes
   const sortedByChange = [...changes]
-    .filter((c) => c.t >= 0 && c.t <= maxStart)
+    .filter((c) => c.t >= 0 && c.t <= maxStart && c.diff > 1.5)
     .sort((a, b) => b.diff - a.diff);
 
   for (const candidate of sortedByChange) {
@@ -159,11 +171,11 @@ function selectBurstTimestamps(
     }
   }
 
-  // Ensure coverage of opening/middle/ending even for calm or static-camera clips
+  // Guarantee opening/middle/ending coverage even on slow or calm clips
   const fallbackAnchors = [
-    Math.min(maxStart, Math.max(0, durationSec * 0.08)),
+    Math.min(maxStart, Math.max(0, durationSec * 0.06)),
     Math.min(maxStart, durationSec * 0.5),
-    Math.min(maxStart, durationSec * 0.82),
+    Math.min(maxStart, durationSec * 0.84),
     Math.min(maxStart, durationSec * 0.28),
     Math.min(maxStart, durationSec * 0.68),
   ];
@@ -188,20 +200,20 @@ function drawTimestampStamp(
   label: string,
   width: number
 ): void {
-  const fontSize = Math.max(14, Math.round(width * 0.036));
+  const fontSize = Math.max(12, Math.round(width * 0.036));
   ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, monospace`;
   const metrics = ctx.measureText(label);
-  const padX = Math.round(fontSize * 0.55);
-  const padY = Math.round(fontSize * 0.3);
+  const padX = Math.round(fontSize * 0.5);
+  const padY = Math.round(fontSize * 0.28);
   const boxW = Math.ceil(metrics.width + padX * 2);
   const boxH = Math.ceil(fontSize + padY * 2);
-  const x = 10;
-  const y = 10;
+  const x = 8;
+  const y = 8;
 
   ctx.fillStyle = 'rgba(0, 0, 0, 0.78)';
   ctx.fillRect(x, y, boxW, boxH);
   ctx.strokeStyle = 'rgba(229, 169, 60, 0.85)';
-  ctx.lineWidth = 1.5;
+  ctx.lineWidth = 1.25;
   ctx.strokeRect(x, y, boxW, boxH);
 
   ctx.fillStyle = '#FFFFFF';
@@ -218,8 +230,10 @@ export async function extractBurstFramesFromVideo(
   video.muted = true;
   video.playsInline = true;
   video.preload = 'auto';
-  video.crossOrigin = 'anonymous';
   video.src = objectUrl;
+
+  let scanCanvas: HTMLCanvasElement | null = null;
+  let outCanvas: HTMLCanvasElement | null = null;
 
   try {
     onProgress?.('Loading video metadata…');
@@ -230,12 +244,12 @@ export async function extractBurstFramesFromVideo(
     const rawW = video.videoWidth || 720;
     const rawH = video.videoHeight || 1280;
 
-    // Small thumbnail canvas for fast visual-change detection
-    const scanMax = 96;
+    // Tiny thumbnail canvas for fast, low-memory visual change detection
+    const scanMax = 80;
     const scanScale = Math.min(1, scanMax / Math.max(rawW, rawH));
     const scanW = Math.max(16, Math.round(rawW * scanScale));
     const scanH = Math.max(16, Math.round(rawH * scanScale));
-    const scanCanvas = document.createElement('canvas');
+    scanCanvas = document.createElement('canvas');
     scanCanvas.width = scanW;
     scanCanvas.height = scanH;
     const scanCtx = scanCanvas.getContext('2d', { willReadFrequently: true });
@@ -243,12 +257,12 @@ export async function extractBurstFramesFromVideo(
       throw new Error('Could not initialize 2D canvas context for frame analysis.');
     }
 
-    // Scan evenly spaced points to detect big visual changes (cuts, motion bursts, transitions)
-    const sampleCount = Math.max(6, Math.min(20, Math.round(durationSec * 1.2) + 4));
+    // Adaptive scan density capped so 40s-180s videos stay fast on mobile
+    const sampleCount = Math.max(6, Math.min(18, Math.round(durationSec * 0.75) + 4));
     const changes: Array<{ t: number; diff: number }> = [];
     let prevPixels: Uint8ClampedArray | null = null;
 
-    onProgress?.(`Scanning ${sampleCount} points for visual changes…`);
+    onProgress?.(`Scanning ${sampleCount} points for cuts & motion…`);
     for (let i = 0; i < sampleCount; i += 1) {
       const t = (durationSec * i) / Math.max(1, sampleCount);
       try {
@@ -257,22 +271,26 @@ export async function extractBurstFramesFromVideo(
         const img = scanCtx.getImageData(0, 0, scanW, scanH).data;
         if (prevPixels) {
           const diff = computeFrameDiff(prevPixels, img);
-          // Slightly back up from the detected peak so the 0.1s burst captures before + across the change
+          // Back up slightly before the peak so the 0.1s burst captures pre-cut + transition + settle
           changes.push({ t: Math.max(0, t - 0.15), diff });
         }
         prevPixels = img;
       } catch {
         // Skip isolated seek glitches and continue
       }
+      if (i % 4 === 3) {
+        await yieldToUi();
+      }
     }
+    prevPixels = null;
 
     const burstTimestamps = selectBurstTimestamps(durationSec, changes);
 
-    // Output frame canvas sized reasonably for mobile upload speed + detail
+    // Output frame canvas tuned for compact Base64 payloads on mobile
     const outScale = Math.min(1, MAX_FRAME_DIM / Math.max(rawW, rawH));
     const outW = Math.max(120, Math.round(rawW * outScale));
     const outH = Math.max(120, Math.round(rawH * outScale));
-    const outCanvas = document.createElement('canvas');
+    outCanvas = document.createElement('canvas');
     outCanvas.width = outW;
     outCanvas.height = outH;
     const outCtx = outCanvas.getContext('2d');
@@ -281,6 +299,7 @@ export async function extractBurstFramesFromVideo(
     }
 
     const frames: ExtractedVideoFrame[] = [];
+    let skippedDuplicateCount = 0;
     const safeMaxT = Math.max(0, durationSec - 0.02);
 
     for (let b = 0; b < burstTimestamps.length; b += 1) {
@@ -288,9 +307,29 @@ export async function extractBurstFramesFromVideo(
       onProgress?.(
         `Extracting burst ${b + 1}/${burstTimestamps.length} at ${formatTimestamp(baseT)}…`
       );
+      let prevBurstThumb: Uint8ClampedArray | null = null;
+
       for (let f = 0; f < BURST_FRAMES_COUNT; f += 1) {
-        const targetT = Math.min(safeMaxT, Number((baseT + f * BURST_STEP_SEC).toFixed(3)));
+        const targetT = Math.min(
+          safeMaxT,
+          Number((baseT + f * BURST_STEP_SEC).toFixed(3))
+        );
         await seekVideoTo(video, targetT);
+
+        // Compare on tiny scan canvas before committing to JPEG encode + Base64 allocation
+        scanCtx.drawImage(video, 0, 0, scanW, scanH);
+        const curThumb = scanCtx.getImageData(0, 0, scanW, scanH).data;
+        const isEdgeFrame = f === 0 || f === BURST_FRAMES_COUNT - 1;
+
+        if (!isEdgeFrame && prevBurstThumb) {
+          const diff = computeFrameDiff(prevBurstThumb, curThumb);
+          if (diff < DUPLICATE_DIFF_THRESHOLD) {
+            skippedDuplicateCount += 1;
+            continue;
+          }
+        }
+        prevBurstThumb = curThumb;
+
         outCtx.drawImage(video, 0, 0, outW, outH);
         const label = `B${b + 1}F${f + 1} · ${formatTimestamp(targetT)}`;
         drawTimestampStamp(outCtx, label, outW);
@@ -299,15 +338,23 @@ export async function extractBurstFramesFromVideo(
         const commaIdx = dataUrl.indexOf(',');
         const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
 
-        frames.push({
-          timestampSec: targetT,
-          label,
-          burstIndex: b + 1,
-          frameInBurst: f + 1,
-          mimeType: 'image/jpeg',
-          base64,
-        });
+        if (base64.length > 100) {
+          frames.push({
+            timestampSec: targetT,
+            label,
+            burstIndex: b + 1,
+            frameInBurst: f + 1,
+            mimeType: 'image/jpeg',
+            base64,
+          });
+        }
       }
+      prevBurstThumb = null;
+      await yieldToUi();
+    }
+
+    if (frames.length === 0) {
+      throw new Error('Frame extraction produced zero usable frames from this video.');
     }
 
     return {
@@ -316,9 +363,20 @@ export async function extractBurstFramesFromVideo(
       height: rawH,
       burstCount: burstTimestamps.length,
       burstTimestamps,
+      skippedDuplicateCount,
       frames,
     };
   } finally {
+    if (scanCanvas) {
+      scanCanvas.width = 0;
+      scanCanvas.height = 0;
+      scanCanvas = null;
+    }
+    if (outCanvas) {
+      outCanvas.width = 0;
+      outCanvas.height = 0;
+      outCanvas = null;
+    }
     video.pause();
     video.removeAttribute('src');
     video.load();
