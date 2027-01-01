@@ -17,8 +17,9 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { MAX_SKILL_CHARS, STORAGE_SKILL_MAKER_API_KEY } from '@/lib/constants';
+import { MAX_SKILL_CHARS } from '@/lib/constants';
 import { formatBytes } from '@/lib/format';
+import { getMaskedApiKeyDisplay } from '@/lib/gemini-client';
 import {
   SkillMakerRequestError,
   analyzeReferenceVideoClient,
@@ -41,6 +42,8 @@ import type {
 interface SkillMakerModalProps {
   open: boolean;
   onClose: () => void;
+  apiKey: string;
+  onOpenApiKeySheet: () => void;
   selectedModel: GeminiModelEntry | null;
   savedSkills: SavedSkill[];
   onSaveSkill: (skill: SavedSkill) => { ok: boolean; error?: string };
@@ -74,6 +77,8 @@ function makeVideoLog(item: PickedFileItem): SkillMakerVideoLog {
 export default function SkillMakerModal({
   open,
   onClose,
+  apiKey,
+  onOpenApiKeySheet,
   selectedModel,
   savedSkills,
   onSaveSkill,
@@ -85,17 +90,6 @@ export default function SkillMakerModal({
 }: SkillMakerModalProps) {
   const [pickedFiles, setPickedFiles] = useState<PickedFileItem[]>([]);
   const [skillNameInput, setSkillNameInput] = useState('');
-  const [apiKey, setApiKey] = useState<string>(() => {
-    if (typeof window === 'undefined') return '';
-    try {
-      return (window.localStorage.getItem(STORAGE_SKILL_MAKER_API_KEY) ?? '').trim();
-    } catch {
-      return '';
-    }
-  });
-  const [apiKeyInput, setApiKeyInput] = useState('');
-  const [editingKey, setEditingKey] = useState(false);
-  const [customModelId, setCustomModelId] = useState('');
   const [isRunning, setIsRunning] = useState(false);
   const [statusNote, setStatusNote] = useState<string>('');
   const [runError, setRunError] = useState<string | null>(null);
@@ -106,7 +100,6 @@ export default function SkillMakerModal({
   const [videoLogs, setVideoLogs] = useState<SkillMakerVideoLog[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const apiKeyInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -116,32 +109,6 @@ export default function SkillMakerModal({
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
   }, [open, isRunning, onClose]);
-
-  const handleSaveApiKey = () => {
-    const trimmed = apiKeyInput.trim();
-    if (!trimmed) return;
-    try {
-      window.localStorage.setItem(STORAGE_SKILL_MAKER_API_KEY, trimmed);
-    } catch {
-      // ignore storage quota failures
-    }
-    setApiKey(trimmed);
-    setApiKeyInput('');
-    setEditingKey(false);
-    setRunError(null);
-    setRunErrorDetail(null);
-  };
-
-  const handleRemoveApiKey = () => {
-    try {
-      window.localStorage.removeItem(STORAGE_SKILL_MAKER_API_KEY);
-    } catch {
-      // ignore
-    }
-    setApiKey('');
-    setApiKeyInput('');
-    setEditingKey(false);
-  };
 
   const handleFilesSelected = (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -177,18 +144,15 @@ export default function SkillMakerModal({
 
     const activeApiKey = apiKey.trim();
     if (!activeApiKey) {
-      setEditingKey(true);
-      setRunError('Save your Gemini API key above so videos upload directly from your browser to Google.');
-      setRunErrorDetail(null);
-      window.setTimeout(() => apiKeyInputRef.current?.focus(), 40);
+      onOpenApiKeySheet();
       return;
     }
 
-    const effectiveModelId = (selectedModel?.id || customModelId).trim();
-    if (!effectiveModelId) {
+    if (!selectedModel) {
       onOpenModelPicker();
       return;
     }
+    const effectiveModelId = selectedModel.id;
     if (pickedFiles.length === 0) {
       setRunError('Pick at least one reference video first.');
       setRunErrorDetail(null);
@@ -545,104 +509,42 @@ export default function SkillMakerModal({
 
             {/* Scrollable content */}
             <div className="flex-1 space-y-5 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5">
-              {/* Browser-only Gemini API key for direct Google upload & analysis */}
-              <section className="space-y-2 rounded-xl border border-[#232730] bg-[#0E1014] p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-xs font-medium text-[#CBD0DA]">
-                    <KeyRound className="h-3.5 w-3.5 text-[#E5A93C]" />
-                    <span>Gemini API Key (Browser Only)</span>
-                  </div>
-                  {apiKey && !editingKey && (
-                    <div className="flex items-center gap-1.5 text-xs">
-                      <span className="font-mono text-[11px] text-emerald-300">
-                        {redactSecretText(apiKey, apiKey)}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={isRunning}
-                        onClick={() => {
-                          setApiKeyInput('');
-                          setEditingKey(true);
-                        }}
-                        className="rounded-md border border-[#262B36] bg-[#171A20] px-2 py-1 text-[11px] text-[#CBD0DA] hover:bg-[#1E222B] disabled:opacity-40"
-                      >
-                        Change
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isRunning}
-                        onClick={handleRemoveApiKey}
-                        className="rounded-md border border-[#262B36] bg-[#171A20] px-2 py-1 text-[11px] text-rose-300 hover:bg-[#1E222B] disabled:opacity-40"
-                      >
-                        Remove
-                      </button>
-                    </div>
+              {/* Shared BYOK Gemini API key status */}
+              <section className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#232730] bg-[#0E1014] p-3 text-xs">
+                <div className="flex min-w-0 items-center gap-2">
+                  <KeyRound className="h-3.5 w-3.5 shrink-0 text-[#E5A93C]" />
+                  {apiKey.trim() ? (
+                    <span className="truncate font-mono text-[11px] text-emerald-300">
+                      Key: {getMaskedApiKeyDisplay(apiKey)}
+                    </span>
+                  ) : (
+                    <span className="text-[#F5C563]">
+                      Gemini API key required for direct browser upload
+                    </span>
                   )}
                 </div>
-                {(!apiKey || editingKey) && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      ref={apiKeyInputRef}
-                      type="password"
-                      value={apiKeyInput}
-                      onChange={(e) => setApiKeyInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') handleSaveApiKey();
-                      }}
-                      disabled={isRunning}
-                      autoComplete="off"
-                      placeholder="Paste your Gemini API key (AIza...)"
-                      className="h-9 min-w-[180px] flex-1 rounded-lg border border-[#232730] bg-[#0B0C0E] px-2.5 font-mono text-xs text-[#F2F3F5] placeholder-[#666D7A] focus-visible:border-[#E5A93C] focus-visible:outline-none"
-                    />
-                    <button
-                      type="button"
-                      disabled={isRunning || !apiKeyInput.trim()}
-                      onClick={handleSaveApiKey}
-                      className="min-h-[36px] rounded-lg bg-[#E5A93C] px-3 text-xs font-semibold text-[#0B0C0E] hover:bg-[#EEB854] disabled:bg-[#232730] disabled:text-[#666D7A]"
-                    >
-                      Save
-                    </button>
-                    {apiKey && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingKey(false);
-                          setApiKeyInput('');
-                        }}
-                        className="min-h-[36px] rounded-lg border border-[#262B36] px-2.5 text-xs text-[#939AA8] hover:text-[#F2F3F5]"
-                      >
-                        Cancel
-                      </button>
-                    )}
-                  </div>
-                )}
-                <p className="text-[11px] leading-relaxed text-[#7D8594]">
-                  Stored only in browser localStorage. Video upload and analysis go directly from your browser to Google, never through our server.
-                </p>
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={onOpenApiKeySheet}
+                  className="shrink-0 rounded-lg border border-[#2B303C] bg-[#171A20] px-2.5 py-1.5 text-[11px] font-medium text-[#F2F3F5] transition-colors hover:bg-[#1E222B] disabled:opacity-40"
+                >
+                  {apiKey.trim() ? 'Change Key' : 'Add API Key'}
+                </button>
               </section>
 
               {/* Model selection prompt */}
               {!selectedModel && (
-                <div className="space-y-2 rounded-xl border border-amber-500/35 bg-amber-950/20 px-3 py-2.5 text-xs text-amber-200">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span>Select a Gemini model to analyze your videos.</span>
-                    <button
-                      type="button"
-                      onClick={onOpenModelPicker}
-                      className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#E5A93C]/50 bg-[#E5A93C]/15 px-2.5 font-medium text-[#F5C563]"
-                    >
-                      <Cpu className="h-3.5 w-3.5" />
-                      <span>Select Model</span>
-                    </button>
-                  </div>
-                  <input
-                    type="text"
-                    value={customModelId}
-                    onChange={(e) => setCustomModelId(e.target.value)}
-                    disabled={isRunning}
-                    placeholder="Or enter model ID directly (e.g. gemini-2.5-pro)"
-                    className="h-8 w-full rounded-lg border border-amber-500/30 bg-[#0B0C0E] px-2.5 font-mono text-[11px] text-[#F2F3F5] placeholder-[#7D8594] focus-visible:border-[#E5A93C] focus-visible:outline-none"
-                  />
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-950/20 px-3 py-2.5 text-xs text-amber-200">
+                  <span>Select a Gemini model to analyze your videos.</span>
+                  <button
+                    type="button"
+                    onClick={onOpenModelPicker}
+                    className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#E5A93C]/50 bg-[#E5A93C]/15 px-2.5 font-medium text-[#F5C563]"
+                  >
+                    <Cpu className="h-3.5 w-3.5" />
+                    <span>Select Model</span>
+                  </button>
                 </div>
               )}
 

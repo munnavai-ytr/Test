@@ -1,38 +1,96 @@
+'use client';
+
 import { GoogleGenAI } from '@google/genai';
-import { GEMINI_API_TIMEOUT_MS } from './constants';
+import { GEMINI_API_TIMEOUT_MS, STORAGE_GEMINI_API_KEY } from './constants';
 import { maskApiKey } from './gemini-utils';
 import type { GeminiApiMethod, GeminiModelEntry } from './types';
 
-function redactServerSecrets(text: string): string {
+const LEGACY_SKILL_MAKER_KEY = 'svt_skill_maker_gemini_api_key';
+
+export function getMaskedApiKeyDisplay(apiKey: string): string {
+  const trimmed = apiKey.trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= 8) return '••••••';
+  return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
+}
+
+export function redactClientSecrets(text: string, apiKey?: string): string {
   let result = maskApiKey(text);
-  const serverKey = process.env.GEMINI_API_KEY?.trim();
-  if (serverKey && serverKey.length >= 6) {
-    const preview =
-      serverKey.length <= 8
-        ? '••••••'
-        : `${serverKey.slice(0, 4)}••••${serverKey.slice(-4)}`;
-    result = result.split(serverKey).join(preview);
+  const trimmedKey = apiKey?.trim();
+  if (trimmedKey && trimmedKey.length >= 6) {
+    const preview = getMaskedApiKeyDisplay(trimmedKey);
+    result = result.split(trimmedKey).join(preview);
+    try {
+      const encoded = encodeURIComponent(trimmedKey);
+      if (encoded !== trimmedKey) {
+        result = result.split(encoded).join(preview);
+      }
+    } catch {
+      // ignore encodeURIComponent edge cases
+    }
   }
   return result;
 }
 
-export function getServerGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Add it in the Settings > Secrets panel.'
-    );
+export function getStoredGeminiApiKey(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const current = (window.localStorage.getItem(STORAGE_GEMINI_API_KEY) ?? '').trim();
+    if (current) return current;
+
+    const legacy = (window.localStorage.getItem(LEGACY_SKILL_MAKER_KEY) ?? '').trim();
+    if (legacy) {
+      window.localStorage.setItem(STORAGE_GEMINI_API_KEY, legacy);
+      window.localStorage.removeItem(LEGACY_SKILL_MAKER_KEY);
+      return legacy;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveStoredGeminiApiKey(apiKey: string): boolean {
+  if (typeof window === 'undefined') return false;
+  const trimmed = apiKey.trim();
+  if (!trimmed) return false;
+  try {
+    window.localStorage.setItem(STORAGE_GEMINI_API_KEY, trimmed);
+    window.localStorage.removeItem(LEGACY_SKILL_MAKER_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function removeStoredGeminiApiKey(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(STORAGE_GEMINI_API_KEY);
+    window.localStorage.removeItem(LEGACY_SKILL_MAKER_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function createBrowserGeminiClient(apiKey: string): GoogleGenAI {
+  const key = apiKey.trim();
+  if (!key) {
+    throw new Error('Gemini API key is required. Add your key via the API Key button.');
   }
   return new GoogleGenAI({
-    apiKey,
+    apiKey: key,
     httpOptions: {
-      headers: { 'User-Agent': 'aistudio-build' },
       timeout: GEMINI_API_TIMEOUT_MS,
     },
   });
 }
 
-export function formatServerGeminiError(err: unknown, modelId?: string): string {
+export function formatBrowserGeminiError(
+  err: unknown,
+  modelId?: string,
+  apiKey?: string
+): string {
   if (!err) {
     return 'Unknown Gemini API error.';
   }
@@ -50,7 +108,7 @@ export function formatServerGeminiError(err: unknown, modelId?: string): string 
     }
   }
 
-  const sanitized = redactServerSecrets(rawMsg);
+  const sanitized = redactClientSecrets(rawMsg, apiKey);
 
   let hint = '';
   if (
@@ -58,13 +116,12 @@ export function formatServerGeminiError(err: unknown, modelId?: string): string 
       sanitized
     )
   ) {
-    hint =
-      ' Check GEMINI_API_KEY in the Settings > Secrets panel and verify it is valid and enabled for this model.';
+    hint = ' Check your Gemini API key in the API Key sheet and verify it has access.';
   } else if (/RESOURCE_EXHAUSTED|\b429\b|quota|rate limit/i.test(sanitized)) {
-    hint = ` Quota or rate limit hit${modelId ? ` for "${modelId}"` : ''}. Try again shortly or check your billing/quota in Settings > Secrets.`;
+    hint = ` Quota or rate limit hit${modelId ? ` for "${modelId}"` : ''}. Try again shortly or pick another model.`;
   } else if (/NOT_FOUND|\b404\b/i.test(sanitized)) {
     hint = modelId
-      ? ` Model "${modelId}" was not found or is unavailable for the configured key. Pick another model.`
+      ? ` Model "${modelId}" was not found or is unavailable for your key. Pick another model.`
       : ' Model was not found. Pick another model.';
   }
 
@@ -114,8 +171,10 @@ export function shouldFallbackToGenerateContent(err: unknown): boolean {
   );
 }
 
-export async function listAllGeminiModelsServer(): Promise<GeminiModelEntry[]> {
-  const ai = getServerGeminiClient();
+export async function listAllGeminiModelsClient(
+  apiKey: string
+): Promise<GeminiModelEntry[]> {
+  const ai = createBrowserGeminiClient(apiKey);
   const models: GeminiModelEntry[] = [];
   const seen = new Set<string>();
 
@@ -141,29 +200,30 @@ export async function listAllGeminiModelsServer(): Promise<GeminiModelEntry[]> {
       });
     }
   } catch (err) {
-    throw new Error(formatServerGeminiError(err));
+    throw new Error(formatBrowserGeminiError(err, undefined, apiKey));
   }
 
   models.sort((a, b) => a.displayName.localeCompare(b.displayName));
   return models;
 }
 
-export interface ServerTextRequest {
+export interface BrowserTextRequest {
+  apiKey: string;
   modelId: string;
   systemInstruction: string;
   prompt: string;
   jsonSchema?: Record<string, unknown>;
 }
 
-export interface ServerTextResult {
+export interface BrowserTextResult {
   rawText: string;
   apiMethod: GeminiApiMethod;
 }
 
-export async function generateTextWithFallbackServer(
-  req: ServerTextRequest
-): Promise<ServerTextResult> {
-  const ai = getServerGeminiClient();
+export async function generateTextWithFallbackClient(
+  req: BrowserTextRequest
+): Promise<BrowserTextResult> {
+  const ai = createBrowserGeminiClient(req.apiKey);
 
   try {
     const interaction = await ai.interactions.create({
@@ -196,7 +256,9 @@ export async function generateTextWithFallbackServer(
     };
   } catch (interactionsErr) {
     if (!shouldFallbackToGenerateContent(interactionsErr)) {
-      throw new Error(formatServerGeminiError(interactionsErr, req.modelId));
+      throw new Error(
+        formatBrowserGeminiError(interactionsErr, req.modelId, req.apiKey)
+      );
     }
 
     try {
@@ -226,86 +288,9 @@ export async function generateTextWithFallbackServer(
         apiMethod: 'models.generateContent',
       };
     } catch (fallbackErr) {
-      throw new Error(formatServerGeminiError(fallbackErr, req.modelId));
-    }
-  }
-}
-
-export interface ServerMultimodalRequest {
-  modelId: string;
-  systemInstruction: string;
-  interactionInput: Array<Record<string, unknown>>;
-  generateContentParts: Array<Record<string, unknown>>;
-}
-
-export async function generateMultimodalWithFallbackServer(
-  req: ServerMultimodalRequest
-): Promise<ServerTextResult> {
-  const ai = getServerGeminiClient();
-
-  try {
-    const interaction = await ai.interactions.create({
-      model: req.modelId,
-      system_instruction: req.systemInstruction,
-      input: req.interactionInput as unknown as Parameters<
-        typeof ai.interactions.create
-      >[0]['input'],
-      store: false,
-    });
-
-    const text = interaction.output_text?.trim() ?? '';
-    if (!text) {
-      const status = String(
-        (interaction as { status?: string }).status ?? 'unknown'
+      throw new Error(
+        formatBrowserGeminiError(fallbackErr, req.modelId, req.apiKey)
       );
-      throw new Error(`Gemini returned an empty analysis (status: ${status}).`);
-    }
-
-    return {
-      rawText: text,
-      apiMethod: 'interactions.create',
-    };
-  } catch (interactionsErr) {
-    if (!shouldFallbackToGenerateContent(interactionsErr)) {
-      throw new Error(formatServerGeminiError(interactionsErr, req.modelId));
-    }
-
-    try {
-      const response = await ai.models.generateContent({
-        model: req.modelId,
-        contents: [
-          {
-            role: 'user',
-            parts: req.generateContentParts,
-          },
-        ] as unknown as Parameters<typeof ai.models.generateContent>[0]['contents'],
-        config: {
-          systemInstruction: req.systemInstruction,
-        },
-      });
-
-      const text = response.text?.trim() ?? '';
-      if (!text) {
-        throw new Error(
-          'Gemini returned an empty analysis from generateContent.'
-        );
-      }
-
-      return {
-        rawText: text,
-        apiMethod: 'models.generateContent',
-      };
-    } catch (fallbackErr) {
-      throw new Error(formatServerGeminiError(fallbackErr, req.modelId));
     }
   }
-}
-
-export function httpStatusFromGeminiError(message: string): number {
-  if (/GEMINI_API_KEY is not configured/i.test(message)) return 503;
-  if (/API_KEY_INVALID|API key not valid|\b401\b/i.test(message)) return 401;
-  if (/PERMISSION_DENIED|\b403\b/i.test(message)) return 403;
-  if (/RESOURCE_EXHAUSTED|\b429\b|quota|rate limit/i.test(message)) return 429;
-  if (/NOT_FOUND|\b404\b/i.test(message)) return 404;
-  return 500;
 }

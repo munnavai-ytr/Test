@@ -25,6 +25,6 @@ export const CANVAS_HEIGHT = 1280;
 export const GEMINI_API_TIMEOUT_MS = 300_000; // 300 seconds
 export const STORAGE_MODEL_ID = 'svt_selected_model_id';
 export const STORAGE_SKILLS = 'svt_saved_skills';
-export const STORAGE_SKILL_MAKER_API_KEY = 'svt_skill_maker_gemini_api_key';
+export const STORAGE_GEMINI_API_KEY = 'svt_gemini_api_key';
 export const MAX_SKILL_CHARS = 100_000;
 

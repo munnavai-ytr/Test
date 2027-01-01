@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { AlertCircle, Check, Loader2, RefreshCw, Search, X } from 'lucide-react';
+import { AlertCircle, Check, KeyRound, Loader2, RefreshCw, Search, X } from 'lucide-react';
 import type { GeminiModelEntry } from '@/lib/types';
 
 interface ModelSheetModalProps {
@@ -14,6 +14,8 @@ interface ModelSheetModalProps {
   loading: boolean;
   error: string | null;
   onRetry: () => void;
+  hasApiKey: boolean;
+  onOpenApiKeySheet: () => void;
 }
 
 export default function ModelSheetModal({
@@ -25,6 +27,8 @@ export default function ModelSheetModal({
   loading,
   error,
   onRetry,
+  hasApiKey,
+  onOpenApiKeySheet,
 }: ModelSheetModalProps) {
   const [query, setQuery] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
@@ -93,11 +97,13 @@ export default function ModelSheetModal({
                   Select Model
                 </h2>
                 <p className="text-xs text-[#939AA8] tabular-nums">
-                  {loading
-                    ? 'Loading available models…'
-                    : error
-                      ? 'Could not load models'
-                      : `${filteredModels.length} of ${models.length} models`}
+                  {!hasApiKey
+                    ? 'Save your Gemini API key to load models'
+                    : loading
+                      ? 'Loading available models…'
+                      : error
+                        ? 'Could not load models'
+                        : `${filteredModels.length} of ${models.length} models`}
                 </p>
               </div>
               <button
@@ -137,7 +143,25 @@ export default function ModelSheetModal({
 
             {/* List */}
             <div className="flex-1 overflow-y-auto overscroll-contain pb-6">
-              {loading ? (
+              {!hasApiKey ? (
+                <div className="flex flex-col items-center justify-center gap-3 px-6 py-14 text-center">
+                  <KeyRound className="h-6 w-6 text-[#E5A93C]" />
+                  <p className="max-w-md text-sm text-[#F2F3F5]">
+                    Add your Gemini API key first to load all models available to your key.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenApiKeySheet();
+                    }}
+                    className="mt-1 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#E5A93C] px-4 text-sm font-semibold text-[#0B0C0E] transition-colors hover:bg-[#EEB854]"
+                  >
+                    <KeyRound className="h-4 w-4" />
+                    <span>Enter API Key</span>
+                  </button>
+                </div>
+              ) : loading ? (
                 <div className="flex flex-col items-center justify-center gap-3 px-6 py-16 text-sm text-[#939AA8]">
                   <Loader2 className="h-5 w-5 animate-spin text-[#E5A93C]" />
                   <span>Loading all available models…</span>
@@ -160,7 +184,7 @@ export default function ModelSheetModal({
               ) : filteredModels.length === 0 ? (
                 <div className="px-6 py-14 text-center text-sm text-[#939AA8]">
                   {models.length === 0
-                    ? 'No models were returned by the server.'
+                    ? 'No models were returned for this API key.'
                     : `No models match “${query}”.`}
                 </div>
               ) : (
