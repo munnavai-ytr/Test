@@ -212,6 +212,14 @@ export interface SavedSkill {
   charCount: number;
 }
 
+export interface SkillMakerErrorDetail {
+  step: string;
+  url?: string;
+  status?: number;
+  responseText?: string;
+  message: string;
+}
+
 export interface SkillMakerVideoLog {
   id: string;
   fileName: string;
@@ -219,6 +227,9 @@ export interface SkillMakerVideoLog {
   sizeBytes: number;
   durationSec?: number;
   uploadStatus: 'pending' | 'uploading' | 'processing' | 'active' | 'failed';
+  uploadMethod?: 'ai.files.upload' | 'resumable-fetch-8mb';
+  uploadProgressPct?: number;
+  uploadBytesSent?: number;
   uploadedFileUri?: string;
   uploadedFileName?: string;
   fileState?: string;
@@ -230,6 +241,7 @@ export interface SkillMakerVideoLog {
   apiMethod?: GeminiApiMethod;
   analysisOutput?: string;
   error?: string;
+  errorDetail?: SkillMakerErrorDetail;
 }
 
 export interface SkillMakerTelemetry {
@@ -246,5 +258,6 @@ export interface SkillMakerTelemetry {
   finalSkillName?: string;
   finalCharCount?: number;
   errors: string[];
+  errorDetails?: SkillMakerErrorDetail[];
   durationMs?: number;
 }

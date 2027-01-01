@@ -8,6 +8,7 @@ import {
   Cpu,
   Download,
   Film,
+  KeyRound,
   Loader2,
   Plus,
   Trash2,
@@ -16,13 +17,15 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { MAX_SKILL_CHARS } from '@/lib/constants';
+import { MAX_SKILL_CHARS, STORAGE_SKILL_MAKER_API_KEY } from '@/lib/constants';
 import { formatBytes } from '@/lib/format';
-import { maskApiKey } from '@/lib/gemini-utils';
 import {
+  SkillMakerRequestError,
   analyzeReferenceVideoClient,
   mergeAnalysesIntoSkillMdClient,
+  redactSecretText,
   resolveVideoMimeType,
+  toSkillMakerError,
   uploadVideoAndWaitActive,
 } from '@/lib/skill-maker-client';
 import { downloadSkillMarkdown } from '@/lib/skills-storage';
@@ -30,6 +33,7 @@ import { extractBurstFramesFromVideo } from '@/lib/video-frames';
 import type {
   GeminiModelEntry,
   SavedSkill,
+  SkillMakerErrorDetail,
   SkillMakerTelemetry,
   SkillMakerVideoLog,
 } from '@/lib/types';
@@ -81,15 +85,28 @@ export default function SkillMakerModal({
 }: SkillMakerModalProps) {
   const [pickedFiles, setPickedFiles] = useState<PickedFileItem[]>([]);
   const [skillNameInput, setSkillNameInput] = useState('');
+  const [apiKey, setApiKey] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      return (window.localStorage.getItem(STORAGE_SKILL_MAKER_API_KEY) ?? '').trim();
+    } catch {
+      return '';
+    }
+  });
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [editingKey, setEditingKey] = useState(false);
+  const [customModelId, setCustomModelId] = useState('');
   const [isRunning, setIsRunning] = useState(false);
   const [statusNote, setStatusNote] = useState<string>('');
   const [runError, setRunError] = useState<string | null>(null);
+  const [runErrorDetail, setRunErrorDetail] = useState<SkillMakerErrorDetail | null>(null);
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
   const [generatedSkill, setGeneratedSkill] = useState<SavedSkill | null>(null);
   const [previewSkill, setPreviewSkill] = useState<SavedSkill | null>(null);
   const [videoLogs, setVideoLogs] = useState<SkillMakerVideoLog[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const apiKeyInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -99,6 +116,32 @@ export default function SkillMakerModal({
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
   }, [open, isRunning, onClose]);
+
+  const handleSaveApiKey = () => {
+    const trimmed = apiKeyInput.trim();
+    if (!trimmed) return;
+    try {
+      window.localStorage.setItem(STORAGE_SKILL_MAKER_API_KEY, trimmed);
+    } catch {
+      // ignore storage quota failures
+    }
+    setApiKey(trimmed);
+    setApiKeyInput('');
+    setEditingKey(false);
+    setRunError(null);
+    setRunErrorDetail(null);
+  };
+
+  const handleRemoveApiKey = () => {
+    try {
+      window.localStorage.removeItem(STORAGE_SKILL_MAKER_API_KEY);
+    } catch {
+      // ignore
+    }
+    setApiKey('');
+    setApiKeyInput('');
+    setEditingKey(false);
+  };
 
   const handleFilesSelected = (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -132,18 +175,29 @@ export default function SkillMakerModal({
   const handleMakeSkill = async () => {
     if (isRunning) return;
 
-    if (!selectedModel) {
+    const activeApiKey = apiKey.trim();
+    if (!activeApiKey) {
+      setEditingKey(true);
+      setRunError('Save your Gemini API key above so videos upload directly from your browser to Google.');
+      setRunErrorDetail(null);
+      window.setTimeout(() => apiKeyInputRef.current?.focus(), 40);
+      return;
+    }
+
+    const effectiveModelId = (selectedModel?.id || customModelId).trim();
+    if (!effectiveModelId) {
       onOpenModelPicker();
       return;
     }
     if (pickedFiles.length === 0) {
       setRunError('Pick at least one reference video first.');
+      setRunErrorDetail(null);
       return;
     }
 
     const runStart = Date.now();
     const runId = `sm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    const modelId = selectedModel.id;
+    const modelId = effectiveModelId;
 
     let currentLogs: SkillMakerVideoLog[] = pickedFiles.map(makeVideoLog);
     let currentTelemetry: SkillMakerTelemetry = {
@@ -154,6 +208,7 @@ export default function SkillMakerModal({
       videos: currentLogs,
       mergeStatus: 'pending',
       errors: [],
+      errorDetails: [],
     };
 
     const updateTelemetry = (
@@ -174,16 +229,20 @@ export default function SkillMakerModal({
       }));
     };
 
-    const pushError = (msg: string) => {
-      const safe = maskApiKey(msg);
+    const pushError = (msg: string, detail?: SkillMakerErrorDetail) => {
+      const safe = redactSecretText(msg, activeApiKey);
       updateTelemetry((prev) => ({
         ...prev,
         errors: prev.errors.includes(safe) ? prev.errors : [...prev.errors, safe],
+        errorDetails: detail
+          ? [...(prev.errorDetails ?? []), detail]
+          : prev.errorDetails,
       }));
     };
 
     setIsRunning(true);
     setRunError(null);
+    setRunErrorDetail(null);
     setStorageWarning(null);
     setGeneratedSkill(null);
     setPreviewSkill(null);
@@ -197,23 +256,41 @@ export default function SkillMakerModal({
         const item = pickedFiles[i];
         const mimeType = resolveVideoMimeType(item.file);
         const label = `Video ${i + 1}/${pickedFiles.length} (${item.file.name})`;
+        let currentVideoStep = 'upload';
 
         try {
-          // 1. Upload video to Gemini Files API and wait until ACTIVE
-          setStatusNote(`${label}: uploading to Gemini…`);
-          patchVideo(item.id, { uploadStatus: 'uploading' });
+          // 1. Upload video directly from browser to Google Files API and wait until ACTIVE
+          setStatusNote(`${label}: uploading directly to Google…`);
+          patchVideo(item.id, {
+            uploadStatus: 'uploading',
+            uploadMethod: 'ai.files.upload',
+            uploadProgressPct: 0,
+            uploadBytesSent: 0,
+          });
 
-          const uploaded = await uploadVideoAndWaitActive({
+          const uploadOutcome = await uploadVideoAndWaitActive({
+            apiKey: activeApiKey,
             file: item.file,
             mimeType,
-            onStatus: (st, fileState, uri, name) => {
+            onStatus: (st, fileState, uri, name, progress) => {
               patchVideo(item.id, {
                 uploadStatus: st,
                 fileState,
                 uploadedFileUri: uri,
                 uploadedFileName: name,
+                uploadMethod: progress?.method,
+                uploadProgressPct: progress?.pct,
+                uploadBytesSent: progress?.bytesSent,
               });
-              if (st === 'processing') {
+              if (st === 'uploading') {
+                if (progress?.method === 'resumable-fetch-8mb' && progress.pct !== undefined) {
+                  setStatusNote(
+                    `${label}: uploading in 8 MB chunks (${progress.pct}%)…`
+                  );
+                } else {
+                  setStatusNote(`${label}: uploading directly to Google…`);
+                }
+              } else if (st === 'processing') {
                 setStatusNote(`${label}: waiting for ACTIVE state (${fileState ?? 'PROCESSING'})…`);
               } else if (st === 'active') {
                 setStatusNote(`${label}: uploaded & ACTIVE`);
@@ -221,8 +298,13 @@ export default function SkillMakerModal({
             },
           });
 
+          const uploaded = uploadOutcome.file;
+
           patchVideo(item.id, {
             uploadStatus: 'active',
+            uploadMethod: uploadOutcome.uploadMethod,
+            uploadProgressPct: 100,
+            uploadBytesSent: item.file.size,
             fileState: uploaded.state,
             uploadedFileUri: uploaded.uri,
             uploadedFileName: uploaded.name,
@@ -230,6 +312,7 @@ export default function SkillMakerModal({
           });
 
           // 2. Extract 6-frame 0.1s bursts in browser with canvas
+          currentVideoStep = 'frame_extract';
           setStatusNote(`${label}: extracting timestamped frame bursts…`);
           patchVideo(item.id, { frameExtractStatus: 'extracting' });
 
@@ -245,13 +328,15 @@ export default function SkillMakerModal({
             burstTimestamps: extracted.burstTimestamps,
           });
 
-          // 3. Analyze video + extracted frames separately
+          // 3. Analyze video + extracted frames directly from browser to Google
+          currentVideoStep = 'analyze';
           setStatusNote(
             `${label}: analyzing video + ${extracted.frames.length} frames with ${modelId}…`
           );
           patchVideo(item.id, { analysisStatus: 'running' });
 
           const analysisRes = await analyzeReferenceVideoClient({
+            apiKey: activeApiKey,
             modelId,
             fileName: item.file.name,
             uploadedFile: uploaded,
@@ -275,9 +360,11 @@ export default function SkillMakerModal({
             analysis: analysisRes.text,
           });
         } catch (videoErr) {
-          const msg = maskApiKey(
-            videoErr instanceof Error ? videoErr.message : String(videoErr)
-          );
+          const wrapped =
+            videoErr instanceof SkillMakerRequestError
+              ? toSkillMakerError(videoErr, currentVideoStep, '', activeApiKey)
+              : toSkillMakerError(videoErr, currentVideoStep, '', activeApiKey);
+          const msg = redactSecretText(wrapped.message, activeApiKey);
           const failedLog = currentLogs.find((v) => v.id === item.id);
           patchVideo(item.id, {
             uploadStatus:
@@ -291,13 +378,14 @@ export default function SkillMakerModal({
             analysisStatus:
               failedLog?.frameExtractStatus === 'done' ? 'failed' : 'pending',
             error: msg,
+            errorDetail: wrapped.detail,
           });
-          pushError(`${label}: ${msg}`);
-          throw new Error(`${label} failed: ${msg}`);
+          pushError(`${label}: ${msg}`, wrapped.detail);
+          throw wrapped;
         }
       }
 
-      // 4. Merge analyses into one skill.md
+      // 4. Merge analyses into one skill.md directly from browser to Google
       setStatusNote(
         analyses.length > 1
           ? `Merging ${analyses.length} analyses into one skill.md…`
@@ -309,6 +397,7 @@ export default function SkillMakerModal({
       }));
 
       const merged = await mergeAnalysesIntoSkillMdClient({
+        apiKey: activeApiKey,
         modelId,
         desiredName: skillNameInput.trim() || undefined,
         analyses,
@@ -356,16 +445,28 @@ export default function SkillMakerModal({
         durationMs: Date.now() - runStart,
       }));
     } catch (err) {
-      const msg = maskApiKey(
-        err instanceof Error ? err.message : String(err)
-      );
+      const wrapped =
+        err instanceof SkillMakerRequestError
+          ? err
+          : toSkillMakerError(err, 'skill_maker', '', activeApiKey);
+      const msg = redactSecretText(wrapped.message, activeApiKey);
       setRunError(msg);
+      setRunErrorDetail(wrapped.detail);
       setStatusNote('');
       updateTelemetry((prev) => ({
         ...prev,
         status: 'failed',
         mergeStatus: prev.mergeStatus === 'running' ? 'failed' : 'skipped',
         errors: prev.errors.includes(msg) ? prev.errors : [...prev.errors, msg],
+        errorDetails: prev.errorDetails?.some(
+          (d) =>
+            d.step === wrapped.detail.step &&
+            d.status === wrapped.detail.status &&
+            d.url === wrapped.detail.url &&
+            d.responseText === wrapped.detail.responseText
+        )
+          ? prev.errorDetails
+          : [...(prev.errorDetails ?? []), wrapped.detail],
         durationMs: Date.now() - runStart,
       }));
     } finally {
@@ -444,18 +545,104 @@ export default function SkillMakerModal({
 
             {/* Scrollable content */}
             <div className="flex-1 space-y-5 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5">
+              {/* Browser-only Gemini API key for direct Google upload & analysis */}
+              <section className="space-y-2 rounded-xl border border-[#232730] bg-[#0E1014] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-[#CBD0DA]">
+                    <KeyRound className="h-3.5 w-3.5 text-[#E5A93C]" />
+                    <span>Gemini API Key (Browser Only)</span>
+                  </div>
+                  {apiKey && !editingKey && (
+                    <div className="flex items-center gap-1.5 text-xs">
+                      <span className="font-mono text-[11px] text-emerald-300">
+                        {redactSecretText(apiKey, apiKey)}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => {
+                          setApiKeyInput('');
+                          setEditingKey(true);
+                        }}
+                        className="rounded-md border border-[#262B36] bg-[#171A20] px-2 py-1 text-[11px] text-[#CBD0DA] hover:bg-[#1E222B] disabled:opacity-40"
+                      >
+                        Change
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={handleRemoveApiKey}
+                        className="rounded-md border border-[#262B36] bg-[#171A20] px-2 py-1 text-[11px] text-rose-300 hover:bg-[#1E222B] disabled:opacity-40"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {(!apiKey || editingKey) && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      ref={apiKeyInputRef}
+                      type="password"
+                      value={apiKeyInput}
+                      onChange={(e) => setApiKeyInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleSaveApiKey();
+                      }}
+                      disabled={isRunning}
+                      autoComplete="off"
+                      placeholder="Paste your Gemini API key (AIza...)"
+                      className="h-9 min-w-[180px] flex-1 rounded-lg border border-[#232730] bg-[#0B0C0E] px-2.5 font-mono text-xs text-[#F2F3F5] placeholder-[#666D7A] focus-visible:border-[#E5A93C] focus-visible:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={isRunning || !apiKeyInput.trim()}
+                      onClick={handleSaveApiKey}
+                      className="min-h-[36px] rounded-lg bg-[#E5A93C] px-3 text-xs font-semibold text-[#0B0C0E] hover:bg-[#EEB854] disabled:bg-[#232730] disabled:text-[#666D7A]"
+                    >
+                      Save
+                    </button>
+                    {apiKey && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingKey(false);
+                          setApiKeyInput('');
+                        }}
+                        className="min-h-[36px] rounded-lg border border-[#262B36] px-2.5 text-xs text-[#939AA8] hover:text-[#F2F3F5]"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                )}
+                <p className="text-[11px] leading-relaxed text-[#7D8594]">
+                  Stored only in browser localStorage. Video upload and analysis go directly from your browser to Google, never through our server.
+                </p>
+              </section>
+
               {/* Model selection prompt */}
               {!selectedModel && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-950/20 px-3 py-2.5 text-xs text-amber-200">
-                  <span>Select a Gemini model to analyze your videos.</span>
-                  <button
-                    type="button"
-                    onClick={onOpenModelPicker}
-                    className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#E5A93C]/50 bg-[#E5A93C]/15 px-2.5 font-medium text-[#F5C563]"
-                  >
-                    <Cpu className="h-3.5 w-3.5" />
-                    <span>Select Model</span>
-                  </button>
+                <div className="space-y-2 rounded-xl border border-amber-500/35 bg-amber-950/20 px-3 py-2.5 text-xs text-amber-200">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span>Select a Gemini model to analyze your videos.</span>
+                    <button
+                      type="button"
+                      onClick={onOpenModelPicker}
+                      className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#E5A93C]/50 bg-[#E5A93C]/15 px-2.5 font-medium text-[#F5C563]"
+                    >
+                      <Cpu className="h-3.5 w-3.5" />
+                      <span>Select Model</span>
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    value={customModelId}
+                    onChange={(e) => setCustomModelId(e.target.value)}
+                    disabled={isRunning}
+                    placeholder="Or enter model ID directly (e.g. gemini-2.5-pro)"
+                    className="h-8 w-full rounded-lg border border-amber-500/30 bg-[#0B0C0E] px-2.5 font-mono text-[11px] text-[#F2F3F5] placeholder-[#7D8594] focus-visible:border-[#E5A93C] focus-visible:outline-none"
+                  />
                 </div>
               )}
 
@@ -573,7 +760,10 @@ export default function SkillMakerModal({
                                         : log.uploadStatus === 'processing'
                                           ? 'processing'
                                           : log.uploadStatus === 'uploading'
-                                            ? 'uploading'
+                                            ? log.uploadMethod === 'resumable-fetch-8mb' &&
+                                              log.uploadProgressPct !== undefined
+                                              ? `uploading ${log.uploadProgressPct}% (8MB)`
+                                              : 'uploading'
                                             : log.uploadStatus === 'active'
                                               ? 'ACTIVE'
                                               : 'queued'}
@@ -631,14 +821,46 @@ export default function SkillMakerModal({
 
               {/* Run Error */}
               {runError && (
-                <div className="rounded-xl border border-rose-500/35 bg-rose-950/25 p-3 text-xs text-rose-200">
-                  <div className="flex items-center gap-1.5 font-semibold text-rose-300">
-                    <XCircle className="h-4 w-4 shrink-0" />
-                    <span>Skill creation failed</span>
+                <div className="space-y-2 rounded-xl border border-rose-500/35 bg-rose-950/25 p-3 text-xs text-rose-200">
+                  <div className="flex items-center justify-between gap-2 font-semibold text-rose-300">
+                    <div className="flex items-center gap-1.5">
+                      <XCircle className="h-4 w-4 shrink-0" />
+                      <span>Skill creation failed</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onOpenDevPanel}
+                      className="rounded-md border border-rose-400/30 bg-rose-950/40 px-2 py-0.5 text-[11px] font-medium text-rose-200 hover:bg-rose-900/50"
+                    >
+                      Open Dev Logs
+                    </button>
                   </div>
-                  <pre className="mt-1.5 whitespace-pre-wrap break-words font-mono text-[11px]">
-                    {runError}
-                  </pre>
+                  {runErrorDetail ? (
+                    <dl className="space-y-1 font-mono text-[11px]">
+                      <div>
+                        <span className="text-rose-300/80">Step: </span>
+                        <span>{runErrorDetail.step}</span>
+                        {runErrorDetail.status !== undefined && (
+                          <span> · HTTP {runErrorDetail.status}</span>
+                        )}
+                      </div>
+                      {runErrorDetail.url && (
+                        <div className="break-all">
+                          <span className="text-rose-300/80">URL: </span>
+                          <span>{runErrorDetail.url}</span>
+                        </div>
+                      )}
+                      {runErrorDetail.responseText && (
+                        <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-rose-500/25 bg-[#0B0C0E] p-2 text-[11px] text-rose-100">
+                          {runErrorDetail.responseText}
+                        </pre>
+                      )}
+                    </dl>
+                  ) : (
+                    <pre className="whitespace-pre-wrap break-words font-mono text-[11px]">
+                      {runError}
+                    </pre>
+                  )}
                 </div>
               )}
 

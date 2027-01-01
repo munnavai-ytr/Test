@@ -331,11 +331,23 @@ export default function DevPanel({
                           }`}
                         >
                           {v.uploadStatus.toUpperCase()}
+                          {v.uploadStatus === 'uploading' &&
+                          v.uploadProgressPct !== undefined
+                            ? ` ${v.uploadProgressPct}%`
+                            : ''}
                           {v.fileState && v.fileState !== v.uploadStatus.toUpperCase()
                             ? ` (${v.fileState})`
                             : ''}
                         </dd>
                       </div>
+                      {v.uploadMethod && (
+                        <div className="flex items-center justify-between gap-2 py-1">
+                          <dt className="text-[#8E95A2]">Upload method</dt>
+                          <dd className="font-mono text-[#CBD0DA]">
+                            {v.uploadMethod}
+                          </dd>
+                        </div>
+                      )}
                       <div className="flex items-center justify-between gap-2 py-1">
                         <dt className="text-[#8E95A2]">Frames extracted</dt>
                         <dd className="font-mono text-[#F2F3F5] tabular-nums">
@@ -358,11 +370,39 @@ export default function DevPanel({
                         </dd>
                       </div>
                     </dl>
-                    {v.error && (
+                    {v.errorDetail ? (
+                      <div className="space-y-1.5 rounded-lg border border-rose-500/35 bg-rose-950/25 p-2.5 font-mono text-[11px] text-rose-200">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span>
+                            <strong className="text-rose-300">Step:</strong> {v.errorDetail.step}
+                          </span>
+                          {v.errorDetail.status !== undefined && (
+                            <span className="rounded bg-rose-950/70 px-1.5 py-0.5 text-rose-300">
+                              HTTP {v.errorDetail.status}
+                            </span>
+                          )}
+                        </div>
+                        {v.errorDetail.url && (
+                          <div className="break-all">
+                            <strong className="text-rose-300">URL:</strong> {v.errorDetail.url}
+                          </div>
+                        )}
+                        {v.errorDetail.responseText && (
+                          <div>
+                            <div className="mb-1 font-semibold text-rose-300">
+                              Response text:
+                            </div>
+                            <pre className="max-h-44 overflow-auto whitespace-pre-wrap break-words rounded border border-rose-500/25 bg-[#0B0C0E] p-2 text-[11px] text-rose-100">
+                              {v.errorDetail.responseText}
+                            </pre>
+                          </div>
+                        )}
+                      </div>
+                    ) : v.error ? (
                       <pre className="whitespace-pre-wrap break-words rounded-lg border border-rose-500/30 bg-rose-950/25 p-2 font-mono text-[11px] text-rose-200">
                         {v.error}
                       </pre>
-                    )}
+                    ) : null}
                     {v.analysisOutput && (
                       <CodeBlock
                         title="Analysis Output"
@@ -382,21 +422,63 @@ export default function DevPanel({
                 />
               )}
 
-              {skillMakerTelemetry.errors.length > 0 && (
+              {(skillMakerTelemetry.errorDetails?.length || skillMakerTelemetry.errors.length > 0) && (
                 <div>
                   <h3 className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-rose-300">
                     <AlertTriangle className="h-3.5 w-3.5" />
-                    <span>Errors ({skillMakerTelemetry.errors.length})</span>
+                    <span>
+                      Errors (
+                      {skillMakerTelemetry.errorDetails?.length
+                        ? skillMakerTelemetry.errorDetails.length
+                        : skillMakerTelemetry.errors.length}
+                      )
+                    </span>
                   </h3>
                   <div className="space-y-2">
-                    {skillMakerTelemetry.errors.map((errMsg, idx) => (
-                      <pre
-                        key={idx}
-                        className="whitespace-pre-wrap break-words rounded-xl border border-rose-500/30 bg-rose-950/25 p-3 font-mono text-[11px] leading-relaxed text-rose-200"
-                      >
-                        {errMsg}
-                      </pre>
-                    ))}
+                    {skillMakerTelemetry.errorDetails &&
+                    skillMakerTelemetry.errorDetails.length > 0
+                      ? skillMakerTelemetry.errorDetails.map((detail, idx) => (
+                          <div
+                            key={idx}
+                            className="space-y-1.5 rounded-xl border border-rose-500/30 bg-rose-950/25 p-3 font-mono text-[11px] leading-relaxed text-rose-200"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span>
+                                <strong className="text-rose-300">Step:</strong> {detail.step}
+                              </span>
+                              {detail.status !== undefined && (
+                                <span className="rounded bg-rose-950/70 px-1.5 py-0.5 text-rose-300">
+                                  HTTP {detail.status}
+                                </span>
+                              )}
+                            </div>
+                            {detail.url && (
+                              <div className="break-all">
+                                <strong className="text-rose-300">URL:</strong> {detail.url}
+                              </div>
+                            )}
+                            {detail.responseText ? (
+                              <div>
+                                <div className="mb-1 font-semibold text-rose-300">
+                                  Response text:
+                                </div>
+                                <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border border-rose-500/25 bg-[#0B0C0E] p-2 text-[11px] text-rose-100">
+                                  {detail.responseText}
+                                </pre>
+                              </div>
+                            ) : (
+                              <div>{detail.message}</div>
+                            )}
+                          </div>
+                        ))
+                      : skillMakerTelemetry.errors.map((errMsg, idx) => (
+                          <pre
+                            key={idx}
+                            className="whitespace-pre-wrap break-words rounded-xl border border-rose-500/30 bg-rose-950/25 p-3 font-mono text-[11px] leading-relaxed text-rose-200"
+                          >
+                            {errMsg}
+                          </pre>
+                        ))}
                   </div>
                 </div>
               )}
