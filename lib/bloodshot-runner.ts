@@ -1,1032 +1,684 @@
-import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+import { APIError, Sandbox } from '@vercel/sandbox';
+import type {
+  BloodshotPollResponse,
+  BloodshotStepKey,
+  BloodshotStepSnapshot,
+  BloodshotVideoMeta,
+} from './bloodshot-types';
 
-export type BloodshotStepKey = 'environment' | 'install' | 'run' | 'verify';
-export type BloodshotStepStatus = 'pending' | 'running' | 'pass' | 'fail' | 'skipped';
+export type {
+  BloodshotPollResponse,
+  BloodshotStepKey,
+  BloodshotStepSnapshot,
+  BloodshotStepStatus,
+  BloodshotVideoMeta,
+} from './bloodshot-types';
 
-export interface BloodshotVideoMeta {
-  runId: string;
-  videoUrl: string;
-  fileName: string;
-  sizeBytes: number;
-  renderMs: number;
-  mp4Valid: boolean;
-}
-
-export type BloodshotStreamEvent =
-  | { type: 'run_start'; runId: string; startedAt: string; tmpDir: string }
-  | { type: 'step_start'; step: BloodshotStepKey; label: string; command?: string; timeoutMs: number }
-  | { type: 'step_log'; step: BloodshotStepKey; stream: 'stdout' | 'stderr' | 'info'; text: string }
-  | {
-      type: 'step_end';
-      step: BloodshotStepKey;
-      status: BloodshotStepStatus;
-      durationMs: number;
-      command?: string;
-      exitCode: number | null;
-      timedOut?: boolean;
-      error?: string;
-      missing?: string[];
-    }
-  | { type: 'video_ready'; video: BloodshotVideoMeta }
-  | {
-      type: 'run_end';
-      runId: string;
-      ok: boolean;
-      totalMs: number;
-      error?: string;
-      failedCommand?: string;
-      exitCode?: number | null;
-      missing?: string[];
-      video?: BloodshotVideoMeta;
-    };
-
-interface StoredVideo {
-  runId: string;
-  tmpDir: string;
-  videoPath: string;
-  sizeBytes: number;
-  renderMs: number;
-  createdAt: number;
-}
-
+const SANDBOX_NAME = 'bloodshot-test';
+const SANDBOX_VCPUS = 4;
+const SANDBOX_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 const INSTALLER_URL = 'https://anoma.ly/release/bloodshot/cli/stable/install';
 
-const TOTAL_TIMEOUT_MS = 280_000;
+const RUN_DIR = '/tmp/bloodshot-run';
+const WORK_DIR = `${RUN_DIR}/work`;
+const BIN_DIR = `${RUN_DIR}/bin`;
+const DATA_DIR = `${RUN_DIR}/data`;
+const LOGS_DIR = `${RUN_DIR}/logs`;
+const STATE_PATH = `${RUN_DIR}/state.json`;
+const OUTPUT_MP4_PATH = `${WORK_DIR}/out.mp4`;
+const ORCHESTRATOR_PATH = `${RUN_DIR}/orchestrator.mjs`;
+const MAX_LOG_CHARS = 120_000;
 
-const TIMEOUTS = {
-  environment: 20_000,
-  installDownload: 60_000,
-  installRun: 150_000,
-  version: 20_000,
-  demo: 240_000,
-  verify: 10_000,
-} as const;
-
-const MAX_STORED_VIDEOS = 3;
-const MAX_CAPTURED_CHARS = 120_000;
-
-// Survive dev module reloads while enforcing strictly one concurrent run
-const globalState = globalThis as typeof globalThis & {
-  __bloodshotRunning?: boolean;
-  __bloodshotVideos?: Map<string, StoredVideo>;
+const STEP_META: Record<BloodshotStepKey, { label: string; command: string; logPath: string }> = {
+  apt: {
+    label: '1. Install ffmpeg & Vulkan packages',
+    command:
+      'sudo apt-get update && sudo apt-get install -y ffmpeg libvulkan1 mesa-vulkan-drivers libglu1-mesa libexif12',
+    logPath: `${LOGS_DIR}/apt.log`,
+  },
+  install: {
+    label: '2. Install Bloodshot',
+    command: `BLOODSHOT_INSTALL_DIR="${BIN_DIR}" curl -fsSL ${INSTALLER_URL} | sh`,
+    logPath: `${LOGS_DIR}/install.log`,
+  },
+  version: {
+    label: '3. Check bloodshot version',
+    command: 'bloodshot version',
+    logPath: `${LOGS_DIR}/version.log`,
+  },
+  demo: {
+    label: '4. Render copper_relay demo',
+    command: 'bloodshot demo copper_relay -o out.mp4',
+    logPath: `${LOGS_DIR}/demo.log`,
+  },
 };
 
-if (!globalState.__bloodshotVideos) {
-  globalState.__bloodshotVideos = new Map<string, StoredVideo>();
+function createEmptySteps(): Record<BloodshotStepKey, BloodshotStepSnapshot> {
+  return {
+    apt: {
+      key: 'apt',
+      label: STEP_META.apt.label,
+      command: STEP_META.apt.command,
+      status: 'pending',
+      logs: '',
+    },
+    install: {
+      key: 'install',
+      label: STEP_META.install.label,
+      command: STEP_META.install.command,
+      status: 'pending',
+      logs: '',
+    },
+    version: {
+      key: 'version',
+      label: STEP_META.version.label,
+      command: STEP_META.version.command,
+      status: 'pending',
+      logs: '',
+    },
+    demo: {
+      key: 'demo',
+      label: STEP_META.demo.label,
+      command: STEP_META.demo.command,
+      status: 'pending',
+      logs: '',
+    },
+  };
 }
 
-const videosMap = globalState.__bloodshotVideos;
-
-export function isBloodshotTestRunning(): boolean {
-  return Boolean(globalState.__bloodshotRunning);
-}
-
-export function getStoredBloodshotVideo(runId: string): StoredVideo | null {
-  if (!/^[a-zA-Z0-9-]+$/.test(runId)) return null;
-  const entry = videosMap.get(runId);
-  if (!entry) return null;
-
-  const baseDir = path.resolve(os.tmpdir());
-  const resolved = path.resolve(entry.videoPath);
-  if (!resolved.startsWith(baseDir + path.sep)) return null;
-  if (!fs.existsSync(resolved)) return null;
-  return entry;
-}
-
-function pruneOldVideos(): void {
-  if (videosMap.size <= MAX_STORED_VIDEOS) return;
-  const sorted = [...videosMap.values()].sort((a, b) => a.createdAt - b.createdAt);
-  while (sorted.length > MAX_STORED_VIDEOS) {
-    const oldest = sorted.shift();
-    if (!oldest) break;
-    videosMap.delete(oldest.runId);
-    try {
-      fs.rmSync(oldest.tmpDir, { recursive: true, force: true });
-    } catch {
-      // ignore cleanup failures
+interface SandboxStateJson {
+  runId: string;
+  cmdId?: string;
+  status: 'running' | 'complete' | 'failed';
+  startedAt: string;
+  startedAtMs: number;
+  finishedAtMs?: number;
+  renderMs?: number;
+  failedCommand?: string;
+  exitCode?: number | null;
+  error?: string;
+  outMp4?: {
+    sizeBytes: number;
+    mp4Valid: boolean;
+  };
+  steps: Record<
+    BloodshotStepKey,
+    {
+      status: 'pending' | 'running' | 'pass' | 'fail' | 'skipped';
+      command: string;
+      durationMs?: number;
+      exitCode?: number | null;
+      error?: string;
     }
-  }
+  >;
 }
 
-interface ExecResult {
-  command: string;
-  exitCode: number | null;
-  signal: NodeJS.Signals | null;
-  timedOut: boolean;
-  aborted: boolean;
-  stdout: string;
-  stderr: string;
-  durationMs: number;
-  spawnError?: string;
+function buildOrchestratorScript(runId: string, startedAt: string, startedAtMs: number): string {
+  return `import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const RUN_ID = ${JSON.stringify(runId)};
+const STARTED_AT = ${JSON.stringify(startedAt)};
+const STARTED_AT_MS = ${JSON.stringify(startedAtMs)};
+const RUN_DIR = ${JSON.stringify(RUN_DIR)};
+const WORK_DIR = ${JSON.stringify(WORK_DIR)};
+const BIN_DIR = ${JSON.stringify(BIN_DIR)};
+const DATA_DIR = ${JSON.stringify(DATA_DIR)};
+const LOGS_DIR = ${JSON.stringify(LOGS_DIR)};
+const STATE_PATH = ${JSON.stringify(STATE_PATH)};
+const OUTPUT_MP4_PATH = ${JSON.stringify(OUTPUT_MP4_PATH)};
+const INSTALLER_URL = ${JSON.stringify(INSTALLER_URL)};
+
+const STEPS = [
+  {
+    key: 'apt',
+    command: 'sudo apt-get update && sudo apt-get install -y ffmpeg libvulkan1 mesa-vulkan-drivers libglu1-mesa libexif12',
+    shellScript: 'set -e; sudo -n apt-get update && sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg libvulkan1 mesa-vulkan-drivers libglu1-mesa libexif12',
+  },
+  {
+    key: 'install',
+    command: 'BLOODSHOT_INSTALL_DIR="' + BIN_DIR + '" curl -fsSL ' + INSTALLER_URL + ' | sh',
+    shellScript: 'set -eo pipefail; mkdir -p "$BLOODSHOT_INSTALL_DIR" "$XDG_DATA_HOME"; chmod 0700 "$RUN_DIR" "$BLOODSHOT_INSTALL_DIR" "$XDG_DATA_HOME"; curl -fsSL ' + INSTALLER_URL + ' | sh',
+  },
+  {
+    key: 'version',
+    command: 'bloodshot version',
+    shellScript: 'set -e; bloodshot version',
+  },
+  {
+    key: 'demo',
+    command: 'bloodshot demo copper_relay -o out.mp4',
+    shellScript: 'set -e; bloodshot demo copper_relay -o out.mp4',
+  },
+];
+
+const state = {
+  runId: RUN_ID,
+  status: 'running',
+  startedAt: STARTED_AT,
+  startedAtMs: STARTED_AT_MS,
+  steps: {
+    apt: { status: 'pending', command: STEPS[0].command },
+    install: { status: 'pending', command: STEPS[1].command },
+    version: { status: 'pending', command: STEPS[2].command },
+    demo: { status: 'pending', command: STEPS[3].command },
+  },
+};
+
+function writeState() {
+  const tmp = STATE_PATH + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+  fs.renameSync(tmp, STATE_PATH);
 }
 
-function appendCapped(current: string, chunk: string): string {
-  if (current.length >= MAX_CAPTURED_CHARS) return current;
-  const remaining = MAX_CAPTURED_CHARS - current.length;
-  return current + (chunk.length > remaining ? chunk.slice(0, remaining) + '\n...[output truncated]' : chunk);
-}
-
-function runCommandStreaming(options: {
-  cmd: string;
-  args: string[];
-  displayCommand: string;
-  cwd?: string;
-  env?: NodeJS.ProcessEnv;
-  timeoutMs: number;
-  timeoutMessage?: string;
-  abortSignal?: AbortSignal;
-  onLog: (stream: 'stdout' | 'stderr', text: string) => void;
-}): Promise<ExecResult> {
-  const started = Date.now();
-  return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
-    let timedOut = false;
-    let aborted = false;
-    let settled = false;
-    let child: ChildProcess | null = null;
-    let timer: NodeJS.Timeout | null = null;
-
-    const killChild = () => {
-      if (!child || !child.pid) return;
-      try {
-        // Kill entire process group when detached
-        process.kill(-child.pid, 'SIGKILL');
-      } catch {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-      }
-    };
-
-    const finish = (
-      exitCode: number | null,
-      signal: NodeJS.Signals | null,
-      spawnError?: string
-    ) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      if (options.abortSignal) {
-        options.abortSignal.removeEventListener('abort', onAbort);
-      }
-      resolve({
-        command: options.displayCommand,
-        exitCode,
-        signal,
-        timedOut,
-        aborted,
-        stdout,
-        stderr,
-        durationMs: Date.now() - started,
-        spawnError,
-      });
-    };
-
-    const onAbort = () => {
-      aborted = true;
-      killChild();
-      finish(null, 'SIGKILL', 'Client disconnected; process terminated.');
-    };
-
-    if (options.abortSignal?.aborted) {
-      aborted = true;
-      finish(null, null, 'Request aborted before command started.');
-      return;
-    }
-
-    try {
-      child = spawn(options.cmd, options.args, {
-        cwd: options.cwd,
-        env: options.env ?? process.env,
-        detached: process.platform !== 'win32',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      options.onLog('stderr', msg + '\n');
-      finish(null, null, msg);
-      return;
-    }
-
-    timer = setTimeout(() => {
-      timedOut = true;
-      options.onLog(
-        'stderr',
-        options.timeoutMessage ??
-          `\n[timeout] Command exceeded ${Math.round(options.timeoutMs / 1000)}s and was terminated.\n`
-      );
-      killChild();
-    }, options.timeoutMs);
-
-    if (options.abortSignal) {
-      options.abortSignal.addEventListener('abort', onAbort, { once: true });
-    }
-
-    child.stdout?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => {
-      stdout = appendCapped(stdout, chunk);
-      options.onLog('stdout', chunk);
-    });
-
-    child.stderr?.setEncoding('utf8');
-    child.stderr?.on('data', (chunk: string) => {
-      stderr = appendCapped(stderr, chunk);
-      options.onLog('stderr', chunk);
-    });
-
-    child.on('error', (err) => {
-      const msg = err.message || String(err);
-      stderr = appendCapped(stderr, msg + '\n');
-      options.onLog('stderr', msg + '\n');
-      finish(null, null, msg);
-    });
-
-    child.on('close', (code, signal) => {
-      finish(code, signal);
-    });
-  });
-}
-
-function detectEnvMissing(output: string): string[] {
-  const missing: string[] = [];
-  if (/Platform:\s*(?!Linux x86_64)/i.test(output)) {
-    const match = output.match(/Platform:\s*([^\n]+)/i);
-    missing.push(`Bloodshot prebuilt CLI supports Linux x86_64 (detected: ${match?.[1]?.trim() ?? 'unknown'}).`);
-  }
-  if (/avx2:\s*NO/i.test(output)) missing.push('CPU flag avx2 (required for x86-64-v3)');
-  if (/bmi2:\s*NO/i.test(output)) missing.push('CPU flag bmi2 (required for x86-64-v3)');
-  if (/glibc_ok:\s*NO/i.test(output)) missing.push('glibc 2.27+');
-  if (/user_id:\s*0\b/.test(output)) {
-    missing.push('Non-root user (official Bloodshot install script refuses root / uid 0)');
-  }
-  if (/tool_curl:\s*MISSING/i.test(output)) missing.push('curl (required by installer)');
-  if (/tool_jq:\s*MISSING/i.test(output)) missing.push('jq (required by installer)');
-  if (/tool_tar:\s*MISSING/i.test(output)) missing.push('tar (required by installer)');
-  if (/tool_openssl:\s*MISSING/i.test(output)) missing.push('openssl (required by installer on Linux)');
-  if (/ffmpeg:\s*MISSING/i.test(output)) missing.push('ffmpeg (not found in PATH)');
-  if (/libvulkan:\s*MISSING/i.test(output)) missing.push('libvulkan.so.1 (Vulkan loader / driver)');
-  return missing;
-}
-
-function detectFailureMissing(combinedOutput: string): string[] {
-  const items: string[] = [];
-  if (/not root|Install Bloodshot as your user/i.test(combinedOutput)) {
-    items.push('Non-root execution user (official installer rejects uid 0 / root).');
-  }
-  const reqMatch = combinedOutput.match(/Bloodshot installation requires ([A-Za-z0-9._-]+)\./);
-  if (reqMatch?.[1]) {
-    items.push(`Installer dependency: ${reqMatch[1]}`);
-  }
-  if (/supports Linux x86_64 and macOS arm64/i.test(combinedOutput)) {
-    items.push('Supported OS/architecture (Linux x86_64 or macOS arm64).');
-  }
-  if (/world-writable directory/i.test(combinedOutput)) {
-    items.push('User-owned non-world-writable install directory (chmod 0700).');
-  }
-  const soMatches = combinedOutput.match(/error while loading shared libraries:\s*([^:\n]+)/gi);
-  if (soMatches) {
-    for (const m of soMatches) {
-      const lib = m.replace(/error while loading shared libraries:\s*/i, '').trim();
-      if (lib && !items.includes(`Shared library: ${lib}`)) {
-        items.push(`Shared library: ${lib}`);
-      }
-    }
-  }
-  if (/GLIBC_[\d.]+['"]? not found/i.test(combinedOutput)) {
-    items.push('Newer glibc version required by binary.');
-  }
-  if (/illegal instruction/i.test(combinedOutput)) {
-    items.push('CPU instruction set support (x86-64-v3: AVX2/BMI2).');
-  }
-  if (/libvulkan|vulkan/i.test(combinedOutput) && /not found|missing|failed|unavailable/i.test(combinedOutput)) {
-    items.push('Vulkan loader / ICD driver (e.g. libvulkan.so.1 / mesa-vulkan-drivers).');
-  }
-  if (/ffmpeg/i.test(combinedOutput) && /not found|missing|failed|error/i.test(combinedOutput)) {
-    items.push('FFmpeg runtime libraries / executable.');
-  }
-  return items;
-}
-
-function isValidMp4File(filePath: string): boolean {
+function isValidMp4(filePath) {
   try {
     const fd = fs.openSync(filePath, 'r');
     const buf = Buffer.alloc(16);
     const bytesRead = fs.readSync(fd, buf, 0, 16, 0);
     fs.closeSync(fd);
     if (bytesRead < 8) return false;
-    // Standard ISO BMFF / MP4 box header has 'ftyp' at bytes 4..7
     return buf.toString('ascii', 4, 8) === 'ftyp';
   } catch {
     return false;
   }
 }
 
-export async function runBloodshotRuntimeTest(
-  emit: (event: BloodshotStreamEvent) => void,
-  abortSignal?: AbortSignal
-): Promise<void> {
-  if (globalState.__bloodshotRunning) {
-    throw new Error('A Bloodshot test is already running.');
+function runShellStep(step) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const logPath = path.join(LOGS_DIR, step.key + '.log');
+    const logStream = fs.createWriteStream(logPath, { flags: 'w' });
+    let tail = '';
+    const appendTail = (text) => {
+      tail = (tail + text).slice(-12000);
+    };
+
+    const child = spawn('bash', ['-lc', step.shellScript], {
+      cwd: WORK_DIR,
+      env: {
+        ...process.env,
+        RUN_DIR,
+        BLOODSHOT_INSTALL_DIR: BIN_DIR,
+        XDG_DATA_HOME: DATA_DIR,
+        PATH: BIN_DIR + ':' + (process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    child.stdout.on('data', (chunk) => {
+      const s = chunk.toString('utf8');
+      logStream.write(s);
+      appendTail(s);
+    });
+
+    child.stderr.on('data', (chunk) => {
+      const s = chunk.toString('utf8');
+      logStream.write(s);
+      appendTail(s);
+    });
+
+    child.on('error', (err) => {
+      const msg = err.message || String(err);
+      logStream.write('\\n' + msg + '\\n');
+      appendTail('\\n' + msg);
+      logStream.end(() => {
+        resolve({ exitCode: null, durationMs: Date.now() - started, tail: tail.trim() });
+      });
+    });
+
+    child.on('close', (code) => {
+      logStream.end(() => {
+        resolve({ exitCode: code, durationMs: Date.now() - started, tail: tail.trim() });
+      });
+    });
+  });
+}
+
+async function main() {
+  fs.mkdirSync(WORK_DIR, { recursive: true });
+  fs.mkdirSync(BIN_DIR, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(LOGS_DIR, { recursive: true });
+  for (const s of STEPS) {
+    fs.writeFileSync(path.join(LOGS_DIR, s.key + '.log'), '');
+  }
+  writeState();
+
+  for (let i = 0; i < STEPS.length; i += 1) {
+    const step = STEPS[i];
+    state.steps[step.key].status = 'running';
+    writeState();
+
+    const res = await runShellStep(step);
+    state.steps[step.key].durationMs = res.durationMs;
+    state.steps[step.key].exitCode = res.exitCode;
+
+    if (step.key === 'demo') {
+      state.renderMs = res.durationMs;
+    }
+
+    let stepError = null;
+    if (res.exitCode !== 0) {
+      stepError = res.tail || ('Command exited with code ' + res.exitCode);
+    } else if (step.key === 'install' && !fs.existsSync(path.join(BIN_DIR, 'bloodshot'))) {
+      stepError = 'Installer finished with exit 0, but ' + path.join(BIN_DIR, 'bloodshot') + ' was not found.';
+    } else if (step.key === 'demo') {
+      if (!fs.existsSync(OUTPUT_MP4_PATH)) {
+        stepError = 'bloodshot exited 0, but out.mp4 was not created.';
+      } else {
+        const stat = fs.statSync(OUTPUT_MP4_PATH);
+        const mp4Valid = isValidMp4(OUTPUT_MP4_PATH);
+        if (stat.size <= 0) {
+          stepError = 'out.mp4 was created but is empty (0 bytes).';
+        } else if (!mp4Valid) {
+          stepError = 'out.mp4 (' + stat.size + ' bytes) does not have a valid MP4 ftyp header.';
+        } else {
+          state.outMp4 = { sizeBytes: stat.size, mp4Valid: true };
+        }
+      }
+    }
+
+    if (stepError) {
+      state.steps[step.key].status = 'fail';
+      state.steps[step.key].error = stepError;
+      for (let j = i + 1; j < STEPS.length; j += 1) {
+        state.steps[STEPS[j].key].status = 'skipped';
+      }
+      state.status = 'failed';
+      state.finishedAtMs = Date.now();
+      state.failedCommand = step.command;
+      state.exitCode = res.exitCode ?? 1;
+      state.error = stepError;
+      writeState();
+      process.exit(1);
+    }
+
+    state.steps[step.key].status = 'pass';
+    writeState();
   }
 
-  globalState.__bloodshotRunning = true;
+  state.status = 'complete';
+  state.finishedAtMs = Date.now();
+  writeState();
+  process.exit(0);
+}
+
+main().catch((err) => {
+  state.status = 'failed';
+  state.finishedAtMs = Date.now();
+  state.error = err && err.stack ? err.stack : String(err);
+  writeState();
+  process.exit(1);
+});
+`;
+}
+
+function isNotFoundSandboxError(err: unknown): boolean {
+  if (err instanceof APIError) {
+    return err.response.status === 404;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b404\b|not_found|not found/i.test(msg);
+}
+
+function formatSandboxError(err: unknown): string {
+  if (err instanceof APIError) {
+    const jsonErr = (err.json as { error?: { message?: string; code?: string } } | undefined)
+      ?.error;
+    if (jsonErr?.message) {
+      return `${jsonErr.message}${jsonErr.code ? ` (${jsonErr.code})` : ''}`;
+    }
+    return err.text || err.message;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+async function readSandboxTextSafe(sandbox: Sandbox, filePath: string): Promise<string | null> {
+  try {
+    const buf = await sandbox.readFileToBuffer({ path: filePath });
+    if (!buf) return null;
+    const text = buf.toString('utf8');
+    if (text.length > MAX_LOG_CHARS) {
+      return `...[earlier output truncated]\n${text.slice(-MAX_LOG_CHARS)}`;
+    }
+    return text;
+  } catch {
+    return null;
+  }
+}
+
+async function stopSandboxQuietly(sandbox: Sandbox): Promise<boolean> {
+  try {
+    await sandbox.stop();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function startBloodshotSandboxTest(): Promise<BloodshotPollResponse> {
+  let existing: Sandbox | null = null;
+  try {
+    existing = await Sandbox.get({ name: SANDBOX_NAME, resume: false });
+  } catch (err) {
+    if (!isNotFoundSandboxError(err)) {
+      throw new Error(`Failed checking existing Vercel Sandbox: ${formatSandboxError(err)}`);
+    }
+  }
+
+  if (existing) {
+    if (existing.status === 'running') {
+      const stateRaw = await readSandboxTextSafe(existing, STATE_PATH);
+      if (stateRaw) {
+        try {
+          const parsed = JSON.parse(stateRaw) as SandboxStateJson;
+          if (parsed.status === 'running') {
+            throw Object.assign(
+              new Error('A Bloodshot test is already running inside the Vercel Sandbox.'),
+              { statusCode: 409 }
+            );
+          }
+        } catch (err) {
+          if ((err as { statusCode?: number }).statusCode === 409) throw err;
+        }
+      } else {
+        throw Object.assign(
+          new Error('A Bloodshot test sandbox is currently active. Wait or stop it first.'),
+          { statusCode: 409 }
+        );
+      }
+      await stopSandboxQuietly(existing);
+    }
+
+    if (existing.status === 'stopping') {
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        await new Promise((r) => setTimeout(r, 500));
+        try {
+          existing = await Sandbox.get({ name: SANDBOX_NAME, resume: false });
+          if (existing.status !== 'stopping') break;
+        } catch (err) {
+          if (isNotFoundSandboxError(err)) {
+            existing = null;
+            break;
+          }
+        }
+      }
+      if (existing && existing.status === 'stopping') {
+        throw Object.assign(
+          new Error('Previous "bloodshot-test" sandbox is still stopping. Please retry in a few seconds.'),
+          { statusCode: 409 }
+        );
+      }
+    }
+
+    if (existing) {
+      try {
+        await existing.delete();
+      } catch (err) {
+        if (!isNotFoundSandboxError(err)) {
+          throw new Error(`Failed clearing previous sandbox "${SANDBOX_NAME}": ${formatSandboxError(err)}`);
+        }
+      }
+    }
+  }
+
   const runId = crypto.randomUUID();
-  const totalStart = Date.now();
-  const totalDeadline = totalStart + TOTAL_TIMEOUT_MS;
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodshot-test-'));
-  const installDir = path.join(tmpDir, 'bin');
-  const dataHome = path.join(tmpDir, 'data');
-  const homeDir = path.join(tmpDir, 'home');
-  const workDir = path.join(tmpDir, 'work');
-  const installerPath = path.join(tmpDir, 'install.sh');
-  const outputMp4 = path.join(workDir, 'out.mp4');
+  const startedAtMs = Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
 
-  let keepTempDir = false;
-
-  const getRemainingMs = () => Math.max(0, totalDeadline - Date.now());
-  const makeTotalTimeoutMsg = () =>
-    `Bloodshot test exceeded the ${TOTAL_TIMEOUT_MS / 1000}s total time limit and was stopped.`;
-
-  const failRun = (
-    error: string,
-    failedCommand?: string,
-    exitCode?: number | null,
-    missing?: string[]
-  ) => {
-    emit({
-      type: 'run_end',
-      runId,
-      ok: false,
-      totalMs: Date.now() - totalStart,
-      error,
-      failedCommand,
-      exitCode: exitCode ?? null,
-      missing,
-    });
-  };
+  const sandbox = await Sandbox.create({
+    name: SANDBOX_NAME,
+    resources: { vcpus: SANDBOX_VCPUS },
+    timeout: SANDBOX_TIMEOUT_MS,
+    persistent: false,
+  });
 
   try {
-    fs.chmodSync(tmpDir, 0o700);
-    for (const d of [installDir, dataHome, homeDir, workDir]) {
-      fs.mkdirSync(d, { mode: 0o700 });
-      fs.chmodSync(d, 0o700);
-    }
+    await sandbox.mkDir(RUN_DIR);
+    await sandbox.mkDir(WORK_DIR);
+    await sandbox.mkDir(LOGS_DIR);
 
-    emit({
-      type: 'run_start',
+    const initialState: SandboxStateJson = {
       runId,
-      startedAt: new Date().toISOString(),
-      tmpDir,
-    });
-
-    // STEP 1: Environment check
-    const envScript = `
-set -u
-echo "=== User & OS ==="
-echo "user_id: $(id -u 2>/dev/null || echo unknown)"
-echo "user: $(id -un 2>/dev/null || echo unknown)"
-echo "Platform: $(uname -s 2>/dev/null || echo unknown) $(uname -m 2>/dev/null || echo unknown)"
-uname -a 2>/dev/null || true
-if [ -r /etc/os-release ]; then
-  . /etc/os-release 2>/dev/null || true
-  echo "distro: \${PRETTY_NAME:-unknown}"
-fi
-
-echo ""
-echo "=== CPU flags (avx2, bmi2) ==="
-if [ -r /proc/cpuinfo ]; then
-  flags="$(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2 || true)"
-  echo "avx2: $(printf '%s' "$flags" | grep -qw avx2 && echo YES || echo NO)"
-  echo "bmi2: $(printf '%s' "$flags" | grep -qw bmi2 && echo YES || echo NO)"
-  echo "cores: $(nproc 2>/dev/null || echo unknown)"
-else
-  echo "avx2: UNKNOWN (/proc/cpuinfo unavailable)"
-  echo "bmi2: UNKNOWN (/proc/cpuinfo unavailable)"
-fi
-
-echo ""
-echo "=== glibc ==="
-if command -v ldd >/dev/null 2>&1; then
-  glibc_line="$(ldd --version 2>&1 | head -n1 || true)"
-  echo "$glibc_line"
-  glibc_ver="$(printf '%s' "$glibc_line" | grep -Eo '[0-9]+\\.[0-9]+' | tail -n1 || true)"
-  if [ -n "$glibc_ver" ]; then
-    awk -v v="$glibc_ver" 'BEGIN { exit (v + 0 >= 2.27 ? 0 : 1) }' && echo "glibc_ok: YES ($glibc_ver >= 2.27)" || echo "glibc_ok: NO ($glibc_ver < 2.27)"
-  else
-    echo "glibc_ok: UNKNOWN"
-  fi
-else
-  echo "ldd: MISSING"
-  echo "glibc_ok: UNKNOWN"
-fi
-
-echo ""
-echo "=== RAM & Free Disk ==="
-if command -v free >/dev/null 2>&1; then
-  free -h 2>/dev/null || true
-elif [ -r /proc/meminfo ]; then
-  grep -E 'MemTotal|MemAvailable' /proc/meminfo || true
-fi
-df -h "$1" 2>/dev/null || df -h /tmp 2>/dev/null || true
-
-echo ""
-echo "=== Vulkan / GPU ==="
-if ls /dev/dri 2>/dev/null | head -n 10; then
-  echo "dri_devices: present"
-else
-  echo "dri_devices: none (/dev/dri not present)"
-fi
-if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q 'libvulkan\\.so\\.1'; then
-  echo "libvulkan: FOUND"
-  ldconfig -p 2>/dev/null | grep 'libvulkan\\.so\\.1' | head -n 3
-elif [ -e /usr/lib/x86_64-linux-gnu/libvulkan.so.1 ] || [ -e /usr/lib64/libvulkan.so.1 ] || [ -e /usr/lib/libvulkan.so.1 ]; then
-  echo "libvulkan: FOUND"
-else
-  echo "libvulkan: MISSING"
-fi
-if command -v vulkaninfo >/dev/null 2>&1; then
-  vulkaninfo --summary 2>&1 | head -n 25 || true
-else
-  echo "vulkaninfo: not installed"
-fi
-if command -v nvidia-smi >/dev/null 2>&1; then
-  nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>&1 | head -n 5 || true
-fi
-
-echo ""
-echo "=== ffmpeg ==="
-if command -v ffmpeg >/dev/null 2>&1; then
-  ffmpeg -version 2>&1 | head -n 2 || true
-else
-  echo "ffmpeg: MISSING"
-fi
-
-echo ""
-echo "=== Installer Prerequisites (per install.sh) ==="
-for t in curl jq tar openssl; do
-  if command -v "$t" >/dev/null 2>&1; then
-    echo "tool_$t: OK ($(command -v "$t"))"
-  else
-    echo "tool_$t: MISSING"
-  fi
-done
-`.trim();
-
-    const envRemaining = getRemainingMs();
-    const envStepTimeout = Math.min(TIMEOUTS.environment, envRemaining);
-    const envUsesTotalCap = envRemaining <= TIMEOUTS.environment;
-
-    emit({
-      type: 'step_start',
-      step: 'environment',
-      label: 'Environment check',
-      command: 'probe OS, arch, CPU flags, glibc, RAM, disk, Vulkan/GPU, ffmpeg',
-      timeoutMs: envStepTimeout,
-    });
-
-    const envRes = await runCommandStreaming({
-      cmd: 'sh',
-      args: ['-c', envScript, '--', tmpDir],
-      displayCommand: 'environment probe (uname, /proc/cpuinfo, ldd, free, df, Vulkan/GPU, ffmpeg)',
-      cwd: tmpDir,
-      timeoutMs: Math.max(1, envStepTimeout),
-      timeoutMessage: envUsesTotalCap
-        ? `\n[timeout] ${makeTotalTimeoutMsg()}\n`
-        : undefined,
-      abortSignal,
-      onLog: (stream, text) => emit({ type: 'step_log', step: 'environment', stream, text }),
-    });
-
-    const envMissing = detectEnvMissing(envRes.stdout + '\n' + envRes.stderr);
-
-    if (envRes.exitCode !== 0 || envRes.timedOut || envRes.aborted) {
-      const errMsg = envRes.timedOut
-        ? envUsesTotalCap || getRemainingMs() === 0
-          ? makeTotalTimeoutMsg()
-          : `Environment probe timed out after ${Math.round(envStepTimeout / 1000)}s.`
-        : envRes.spawnError || `Environment probe exited with code ${envRes.exitCode}.`;
-      emit({
-        type: 'step_end',
-        step: 'environment',
-        status: 'fail',
-        durationMs: envRes.durationMs,
-        command: envRes.command,
-        exitCode: envRes.exitCode,
-        timedOut: envRes.timedOut,
-        error: errMsg,
-        missing: envMissing,
-      });
-      failRun(errMsg, envRes.command, envRes.exitCode, envMissing);
-      return;
-    }
-
-    emit({
-      type: 'step_end',
-      step: 'environment',
-      status: 'pass',
-      durationMs: envRes.durationMs,
-      command: envRes.command,
-      exitCode: envRes.exitCode,
-      missing: envMissing.length > 0 ? envMissing : undefined,
-    });
-
-    // STEP 2: Install Bloodshot into private writable temp folder using official installer
-    const installDisplayCmd = `curl -fsSL ${INSTALLER_URL} -o install.sh && BLOODSHOT_INSTALL_DIR="${installDir}" XDG_DATA_HOME="${dataHome}" sh install.sh`;
-    const dlRemaining = getRemainingMs();
-    emit({
-      type: 'step_start',
-      step: 'install',
-      label: 'Install Bloodshot',
-      command: installDisplayCmd,
-      timeoutMs: Math.min(TIMEOUTS.installDownload + TIMEOUTS.installRun, dlRemaining),
-    });
-
-    if (dlRemaining <= 0) {
-      const errMsg = makeTotalTimeoutMsg();
-      emit({
-        type: 'step_end',
-        step: 'install',
-        status: 'fail',
-        durationMs: 0,
-        command: installDisplayCmd,
-        exitCode: null,
-        timedOut: true,
-        error: errMsg,
-      });
-      failRun(errMsg, installDisplayCmd, null);
-      return;
-    }
-
-    emit({
-      type: 'step_log',
-      step: 'install',
-      stream: 'info',
-      text: `Install folder: ${installDir}\nData folder: ${dataHome}\nDownloading ${INSTALLER_URL}\n`,
-    });
-
-    const dlStepTimeout = Math.min(TIMEOUTS.installDownload, dlRemaining);
-    const dlUsesTotalCap = dlRemaining <= TIMEOUTS.installDownload;
-
-    const dlRes = await runCommandStreaming({
-      cmd: 'curl',
-      args: [
-        '-fsSL',
-        '--proto',
-        '=https',
-        '--proto-redir',
-        '=https',
-        '--connect-timeout',
-        '15',
-        '--max-time',
-        String(Math.max(1, Math.min(55, Math.floor(dlStepTimeout / 1000)))),
-        INSTALLER_URL,
-        '-o',
-        installerPath,
-      ],
-      displayCommand: `curl -fsSL ${INSTALLER_URL} -o ${installerPath}`,
-      cwd: tmpDir,
-      timeoutMs: dlStepTimeout,
-      timeoutMessage: dlUsesTotalCap
-        ? `\n[timeout] ${makeTotalTimeoutMsg()}\n`
-        : undefined,
-      abortSignal,
-      onLog: (stream, text) => emit({ type: 'step_log', step: 'install', stream, text }),
-    });
-
-    if (dlRes.exitCode !== 0 || dlRes.timedOut || dlRes.aborted || !fs.existsSync(installerPath)) {
-      const combined = `${dlRes.stdout}\n${dlRes.stderr}\n${dlRes.spawnError ?? ''}`.trim();
-      const missing = detectFailureMissing(combined);
-      if (dlRes.spawnError?.includes('ENOENT')) {
-        missing.push('curl executable');
-      }
-      const errMsg = dlRes.timedOut
-        ? dlUsesTotalCap || getRemainingMs() === 0
-          ? makeTotalTimeoutMsg()
-          : `Downloading Bloodshot installer timed out after ${Math.round(dlStepTimeout / 1000)}s.`
-        : combined || `Download failed with exit code ${dlRes.exitCode}.`;
-      emit({
-        type: 'step_end',
-        step: 'install',
-        status: 'fail',
-        durationMs: dlRes.durationMs,
-        command: dlRes.command,
-        exitCode: dlRes.exitCode,
-        timedOut: dlRes.timedOut,
-        error: errMsg,
-        missing,
-      });
-      failRun(errMsg, dlRes.command, dlRes.exitCode, missing);
-      return;
-    }
-
-    const instRemaining = getRemainingMs();
-    if (instRemaining <= 0) {
-      const errMsg = makeTotalTimeoutMsg();
-      emit({
-        type: 'step_end',
-        step: 'install',
-        status: 'fail',
-        durationMs: dlRes.durationMs,
-        command: installDisplayCmd,
-        exitCode: null,
-        timedOut: true,
-        error: errMsg,
-      });
-      failRun(errMsg, installDisplayCmd, null);
-      return;
-    }
-
-    const instStepTimeout = Math.min(TIMEOUTS.installRun, instRemaining);
-    const instUsesTotalCap = instRemaining <= TIMEOUTS.installRun;
-
-    emit({
-      type: 'step_log',
-      step: 'install',
-      stream: 'info',
-      text: `Running official installer (BLOODSHOT_INSTALL_DIR=${installDir}, XDG_DATA_HOME=${dataHome})...\n`,
-    });
-
-    const installEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      BLOODSHOT_INSTALL_DIR: installDir,
-      XDG_DATA_HOME: dataHome,
-      HOME: homeDir,
-      TMPDIR: tmpDir,
+      status: 'running',
+      startedAt,
+      startedAtMs,
+      steps: {
+        apt: { status: 'running', command: STEP_META.apt.command },
+        install: { status: 'pending', command: STEP_META.install.command },
+        version: { status: 'pending', command: STEP_META.version.command },
+        demo: { status: 'pending', command: STEP_META.demo.command },
+      },
     };
 
-    const instRes = await runCommandStreaming({
-      cmd: 'sh',
-      args: [installerPath],
-      displayCommand: `BLOODSHOT_INSTALL_DIR="${installDir}" XDG_DATA_HOME="${dataHome}" HOME="${homeDir}" sh install.sh`,
-      cwd: tmpDir,
-      env: installEnv,
-      timeoutMs: instStepTimeout,
-      timeoutMessage: instUsesTotalCap
-        ? `\n[timeout] ${makeTotalTimeoutMsg()}\n`
-        : undefined,
-      abortSignal,
-      onLog: (stream, text) => emit({ type: 'step_log', step: 'install', stream, text }),
+    const orchestratorCode = buildOrchestratorScript(runId, startedAt, startedAtMs);
+
+    await sandbox.writeFiles([
+      { path: ORCHESTRATOR_PATH, content: Buffer.from(orchestratorCode, 'utf8'), mode: 0o700 },
+      { path: STATE_PATH, content: Buffer.from(JSON.stringify(initialState, null, 2), 'utf8') },
+    ]);
+
+    const cmd = await sandbox.runCommand({
+      cmd: 'node',
+      args: [ORCHESTRATOR_PATH],
+      cwd: WORK_DIR,
+      detached: true,
     });
 
-    const bloodshotBin = path.join(installDir, 'bloodshot');
-    const installDuration = dlRes.durationMs + instRes.durationMs;
+    const steps = createEmptySteps();
+    steps.apt.status = 'running';
 
-    if (
-      instRes.exitCode !== 0 ||
-      instRes.timedOut ||
-      instRes.aborted ||
-      !fs.existsSync(bloodshotBin)
-    ) {
-      const combined = `${instRes.stderr}\n${instRes.stdout}\n${instRes.spawnError ?? ''}`.trim();
-      const missing = detectFailureMissing(combined);
-      if (!fs.existsSync(bloodshotBin) && instRes.exitCode === 0) {
-        missing.push(`Expected binary at ${bloodshotBin}`);
-      }
-      // Combine with env missing notes if relevant (e.g. root / missing tools)
-      for (const item of envMissing) {
-        if (
-          /root|curl|jq|tar|openssl|glibc|avx2|bmi2|x86_64/i.test(item) &&
-          !missing.includes(item)
-        ) {
-          missing.push(item);
-        }
-      }
-      const errMsg = instRes.timedOut
-        ? instUsesTotalCap || getRemainingMs() === 0
-          ? makeTotalTimeoutMsg()
-          : `Bloodshot installation timed out after ${Math.round(instStepTimeout / 1000)}s.`
-        : combined || `Installer exited with code ${instRes.exitCode}.`;
-      emit({
-        type: 'step_end',
-        step: 'install',
-        status: 'fail',
-        durationMs: installDuration,
-        command: instRes.command,
-        exitCode: instRes.exitCode,
-        timedOut: instRes.timedOut,
-        error: errMsg,
-        missing,
-      });
-      failRun(errMsg, instRes.command, instRes.exitCode, missing);
-      return;
-    }
-
-    emit({
-      type: 'step_end',
-      step: 'install',
-      status: 'pass',
-      durationMs: installDuration,
-      command: instRes.command,
-      exitCode: instRes.exitCode,
-    });
-
-    // STEP 3: Run bloodshot version, then BLOODSHOT_TRACE=cpu bloodshot demo copper_relay -o out.mp4
-    const runDisplayCmd = `bloodshot version && BLOODSHOT_TRACE=cpu bloodshot demo copper_relay -o out.mp4`;
-    const verRemaining = getRemainingMs();
-    emit({
-      type: 'step_start',
-      step: 'run',
-      label: 'Run Bloodshot',
-      command: runDisplayCmd,
-      timeoutMs: Math.min(TIMEOUTS.version + TIMEOUTS.demo, verRemaining),
-    });
-
-    if (verRemaining <= 0) {
-      const errMsg = makeTotalTimeoutMsg();
-      emit({
-        type: 'step_end',
-        step: 'run',
-        status: 'fail',
-        durationMs: 0,
-        command: runDisplayCmd,
-        exitCode: null,
-        timedOut: true,
-        error: errMsg,
-      });
-      failRun(errMsg, runDisplayCmd, null);
-      return;
-    }
-
-    const runEnv: NodeJS.ProcessEnv = {
-      ...installEnv,
-      PATH: `${installDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
-      BLOODSHOT_TRACE: 'cpu',
-      BLOODSHOT_GPU_INFO: '1',
-      BLOOD_CACHE_DIR: path.join(tmpDir, 'blood-cache'),
+    return {
+      runId,
+      cmdId: cmd.cmdId,
+      sandboxName: SANDBOX_NAME,
+      sandboxStatus: sandbox.status,
+      status: 'running',
+      startedAt,
+      totalMs: Date.now() - startedAtMs,
+      steps,
     };
-
-    try {
-      fs.mkdirSync(path.join(tmpDir, 'blood-cache'), { mode: 0o700 });
-    } catch {
-      // ignore
-    }
-
-    emit({
-      type: 'step_log',
-      step: 'run',
-      stream: 'info',
-      text: `$ ${bloodshotBin} version\n`,
-    });
-
-    const verStepTimeout = Math.min(TIMEOUTS.version, verRemaining);
-    const verUsesTotalCap = verRemaining <= TIMEOUTS.version;
-
-    const verRes = await runCommandStreaming({
-      cmd: bloodshotBin,
-      args: ['version'],
-      displayCommand: `${bloodshotBin} version`,
-      cwd: workDir,
-      env: runEnv,
-      timeoutMs: verStepTimeout,
-      timeoutMessage: verUsesTotalCap
-        ? `\n[timeout] ${makeTotalTimeoutMsg()}\n`
-        : undefined,
-      abortSignal,
-      onLog: (stream, text) => emit({ type: 'step_log', step: 'run', stream, text }),
-    });
-
-    if (verRes.exitCode !== 0 || verRes.timedOut || verRes.aborted) {
-      const combined = `${verRes.stderr}\n${verRes.stdout}\n${verRes.spawnError ?? ''}`.trim();
-      const missing = detectFailureMissing(combined);
-      const errMsg = verRes.timedOut
-        ? verUsesTotalCap || getRemainingMs() === 0
-          ? makeTotalTimeoutMsg()
-          : `bloodshot version timed out after ${Math.round(verStepTimeout / 1000)}s.`
-        : combined || `bloodshot version exited with code ${verRes.exitCode}.`;
-      emit({
-        type: 'step_end',
-        step: 'run',
-        status: 'fail',
-        durationMs: verRes.durationMs,
-        command: verRes.command,
-        exitCode: verRes.exitCode,
-        timedOut: verRes.timedOut,
-        error: errMsg,
-        missing,
-      });
-      failRun(errMsg, verRes.command, verRes.exitCode, missing);
-      return;
-    }
-
-    const demoRemaining = getRemainingMs();
-    if (demoRemaining <= 0) {
-      const errMsg = makeTotalTimeoutMsg();
-      emit({
-        type: 'step_end',
-        step: 'run',
-        status: 'fail',
-        durationMs: verRes.durationMs,
-        command: `BLOODSHOT_TRACE=cpu ${bloodshotBin} demo copper_relay -o out.mp4`,
-        exitCode: null,
-        timedOut: true,
-        error: errMsg,
-      });
-      failRun(errMsg, `BLOODSHOT_TRACE=cpu ${bloodshotBin} demo copper_relay -o out.mp4`, null);
-      return;
-    }
-
-    const demoStepTimeout = Math.min(TIMEOUTS.demo, demoRemaining);
-    const demoUsesTotalCap = demoRemaining <= TIMEOUTS.demo;
-
-    emit({
-      type: 'step_log',
-      step: 'run',
-      stream: 'info',
-      text: `\n$ BLOODSHOT_TRACE=cpu ${bloodshotBin} demo copper_relay -o ${outputMp4}\n`,
-    });
-
-    const demoStart = Date.now();
-    const demoRes = await runCommandStreaming({
-      cmd: bloodshotBin,
-      args: ['demo', 'copper_relay', '-o', outputMp4],
-      displayCommand: `BLOODSHOT_TRACE=cpu ${bloodshotBin} demo copper_relay -o out.mp4`,
-      cwd: workDir,
-      env: runEnv,
-      timeoutMs: demoStepTimeout,
-      timeoutMessage: demoUsesTotalCap
-        ? `\n[timeout] ${makeTotalTimeoutMsg()}\n`
-        : undefined,
-      abortSignal,
-      onLog: (stream, text) => emit({ type: 'step_log', step: 'run', stream, text }),
-    });
-    const renderMs = Date.now() - demoStart;
-
-    if (demoRes.exitCode !== 0 || demoRes.timedOut || demoRes.aborted) {
-      const combined = `${demoRes.stderr}\n${demoRes.stdout}\n${demoRes.spawnError ?? ''}`.trim();
-      const missing = detectFailureMissing(combined);
-      for (const item of envMissing) {
-        if (/vulkan|ffmpeg|avx2|bmi2|glibc/i.test(item) && !missing.includes(item)) {
-          missing.push(item);
-        }
-      }
-      const errMsg = demoRes.timedOut
-        ? demoUsesTotalCap || getRemainingMs() === 0
-          ? makeTotalTimeoutMsg()
-          : `bloodshot demo copper_relay timed out after ${Math.round(demoStepTimeout / 1000)}s.`
-        : combined || `bloodshot demo copper_relay exited with code ${demoRes.exitCode}.`;
-      emit({
-        type: 'step_end',
-        step: 'run',
-        status: 'fail',
-        durationMs: verRes.durationMs + demoRes.durationMs,
-        command: demoRes.command,
-        exitCode: demoRes.exitCode,
-        timedOut: demoRes.timedOut,
-        error: errMsg,
-        missing,
-      });
-      failRun(errMsg, demoRes.command, demoRes.exitCode, missing);
-      return;
-    }
-
-    emit({
-      type: 'step_end',
-      step: 'run',
-      status: 'pass',
-      durationMs: verRes.durationMs + demoRes.durationMs,
-      command: demoRes.command,
-      exitCode: demoRes.exitCode,
-    });
-
-    // STEP 4: Verify MP4 output genuinely exists and has MP4 ftyp header
-    const verifyStart = Date.now();
-    const verifyRemaining = getRemainingMs();
-    emit({
-      type: 'step_start',
-      step: 'verify',
-      label: 'Verify MP4 output',
-      command: `stat & verify MP4 header: ${outputMp4}`,
-      timeoutMs: Math.min(TIMEOUTS.verify, verifyRemaining),
-    });
-
-    if (verifyRemaining <= 0) {
-      const errMsg = makeTotalTimeoutMsg();
-      emit({
-        type: 'step_end',
-        step: 'verify',
-        status: 'fail',
-        durationMs: Date.now() - verifyStart,
-        command: 'check out.mp4',
-        exitCode: null,
-        timedOut: true,
-        error: errMsg,
-      });
-      failRun(errMsg, 'check out.mp4', null);
-      return;
-    }
-
-    if (!fs.existsSync(outputMp4)) {
-      const errMsg = `Bloodshot exited 0, but no output file was created at ${outputMp4}.`;
-      emit({
-        type: 'step_end',
-        step: 'verify',
-        status: 'fail',
-        durationMs: Date.now() - verifyStart,
-        command: 'check out.mp4',
-        exitCode: 1,
-        error: errMsg,
-        missing: ['Expected output MP4 file (out.mp4) was not created.'],
-      });
-      failRun(errMsg, 'check out.mp4', 1, ['out.mp4']);
-      return;
-    }
-
-    const stat = fs.statSync(outputMp4);
-    if (stat.size <= 0) {
-      const errMsg = `Bloodshot produced an empty file (0 bytes) at ${outputMp4}.`;
-      emit({
-        type: 'step_end',
-        step: 'verify',
-        status: 'fail',
-        durationMs: Date.now() - verifyStart,
-        command: 'check out.mp4',
-        exitCode: 1,
-        error: errMsg,
-        missing: ['Non-empty MP4 output file.'],
-      });
-      failRun(errMsg, 'check out.mp4', 1, ['Non-empty MP4 file']);
-      return;
-    }
-
-    const mp4Valid = isValidMp4File(outputMp4);
-    if (!mp4Valid) {
-      const errMsg = `Output file (${stat.size} bytes) does not contain a valid MP4 ftyp header.`;
-      emit({
-        type: 'step_end',
-        step: 'verify',
-        status: 'fail',
-        durationMs: Date.now() - verifyStart,
-        command: 'check out.mp4 ftyp header',
-        exitCode: 1,
-        error: errMsg,
-        missing: ['Valid MP4 container header (ftyp).'],
-      });
-      failRun(errMsg, 'check out.mp4 ftyp header', 1, ['Valid MP4 container header']);
-      return;
-    }
-
-    keepTempDir = true;
-    videosMap.set(runId, {
-      runId,
-      tmpDir,
-      videoPath: outputMp4,
-      sizeBytes: stat.size,
-      renderMs,
-      createdAt: Date.now(),
-    });
-    pruneOldVideos();
-
-    const videoMeta: BloodshotVideoMeta = {
-      runId,
-      videoUrl: `/api/bloodshot-test/video/${encodeURIComponent(runId)}`,
-      fileName: 'out.mp4',
-      sizeBytes: stat.size,
-      renderMs,
-      mp4Valid: true,
-    };
-
-    emit({
-      type: 'step_log',
-      step: 'verify',
-      stream: 'info',
-      text: `Verified MP4: ${stat.size} bytes (ftyp header OK)\nRender time: ${(renderMs / 1000).toFixed(2)}s\n`,
-    });
-
-    emit({
-      type: 'step_end',
-      step: 'verify',
-      status: 'pass',
-      durationMs: Date.now() - verifyStart,
-      command: 'check out.mp4',
-      exitCode: 0,
-    });
-
-    emit({ type: 'video_ready', video: videoMeta });
-    emit({
-      type: 'run_end',
-      runId,
-      ok: true,
-      totalMs: Date.now() - totalStart,
-      video: videoMeta,
-    });
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    failRun(errMsg, undefined, null, detectFailureMissing(errMsg));
-  } finally {
-    globalState.__bloodshotRunning = false;
-    if (!keepTempDir) {
+    await stopSandboxQuietly(sandbox);
+    throw new Error(`Failed starting Bloodshot test inside sandbox: ${formatSandboxError(err)}`);
+  }
+}
+
+export async function pollBloodshotSandboxTest(params: {
+  runId: string;
+  cmdId?: string;
+}): Promise<BloodshotPollResponse> {
+  let sandbox: Sandbox;
+  try {
+    sandbox = await Sandbox.get({ name: SANDBOX_NAME, resume: false });
+  } catch (err) {
+    throw Object.assign(
+      new Error(`Could not connect to sandbox "${SANDBOX_NAME}": ${formatSandboxError(err)}`),
+      { statusCode: isNotFoundSandboxError(err) ? 404 : 500 }
+    );
+  }
+
+  const [stateRaw, aptLog, installLog, versionLog, demoLog] = await Promise.all([
+    readSandboxTextSafe(sandbox, STATE_PATH),
+    readSandboxTextSafe(sandbox, STEP_META.apt.logPath),
+    readSandboxTextSafe(sandbox, STEP_META.install.logPath),
+    readSandboxTextSafe(sandbox, STEP_META.version.logPath),
+    readSandboxTextSafe(sandbox, STEP_META.demo.logPath),
+  ]);
+
+  const logsByStep: Record<BloodshotStepKey, string> = {
+    apt: aptLog ?? '',
+    install: installLog ?? '',
+    version: versionLog ?? '',
+    demo: demoLog ?? '',
+  };
+
+  let parsed: SandboxStateJson | null = null;
+  if (stateRaw) {
+    try {
+      parsed = JSON.parse(stateRaw) as SandboxStateJson;
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (parsed && parsed.runId !== params.runId) {
+    throw Object.assign(
+      new Error(`Run ID mismatch (sandbox is running "${parsed.runId}").`),
+      { statusCode: 409 }
+    );
+  }
+
+  const steps = createEmptySteps();
+  if (parsed) {
+    for (const key of ['apt', 'install', 'version', 'demo'] as BloodshotStepKey[]) {
+      const s = parsed.steps?.[key];
+      if (s) {
+        steps[key] = {
+          key,
+          label: STEP_META[key].label,
+          command: s.command || STEP_META[key].command,
+          status: s.status,
+          durationMs: s.durationMs,
+          exitCode: s.exitCode,
+          error: s.error,
+          logs: logsByStep[key],
+        };
+      }
+    }
+  } else {
+    for (const key of ['apt', 'install', 'version', 'demo'] as BloodshotStepKey[]) {
+      steps[key].logs = logsByStep[key];
+    }
+  }
+
+  let status: 'running' | 'complete' | 'failed' = parsed?.status ?? 'running';
+  let error = parsed?.error;
+  let failedCommand = parsed?.failedCommand;
+  let exitCode = parsed?.exitCode;
+
+  // Detect unexpected command termination or sandbox termination if state.json wasn't finalized
+  if (status === 'running') {
+    if (sandbox.status !== 'running') {
+      status = 'failed';
+      error = `Sandbox "${SANDBOX_NAME}" stopped unexpectedly with status "${sandbox.status}".`;
+    } else if (params.cmdId) {
       try {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
+        const cmd = await sandbox.getCommand(params.cmdId);
+        if (cmd.exitCode !== null && cmd.exitCode !== 0) {
+          const cmdOut = await cmd.output('both').catch(() => '');
+          status = 'failed';
+          exitCode = cmd.exitCode;
+          error = cmdOut.trim() || `Sandbox runner exited unexpectedly with code ${cmd.exitCode}.`;
+        }
       } catch {
-        // ignore cleanup error
+        // ignore transient command lookup errors while running
       }
     }
   }
+
+  let sandboxStopped = false;
+  if (status === 'failed') {
+    sandboxStopped = await stopSandboxQuietly(sandbox);
+  }
+
+  let video: BloodshotVideoMeta | undefined;
+  if (status === 'complete' && parsed?.outMp4?.mp4Valid) {
+    video = {
+      runId: parsed.runId,
+      videoUrl: `/api/bloodshot-test/video/${encodeURIComponent(parsed.runId)}`,
+      fileName: 'out.mp4',
+      sizeBytes: parsed.outMp4.sizeBytes,
+      renderMs: parsed.renderMs ?? 0,
+      mp4Valid: true,
+    };
+  } else if (status === 'complete') {
+    status = 'failed';
+    error = 'All steps exited 0, but verified out.mp4 metadata was missing.';
+    sandboxStopped = await stopSandboxQuietly(sandbox);
+  }
+
+  const startedAtMs = parsed?.startedAtMs ?? Date.now();
+  const totalMs =
+    parsed?.finishedAtMs !== undefined
+      ? Math.max(0, parsed.finishedAtMs - startedAtMs)
+      : Math.max(0, Date.now() - startedAtMs);
+
+  return {
+    runId: parsed?.runId ?? params.runId,
+    cmdId: params.cmdId,
+    sandboxName: SANDBOX_NAME,
+    sandboxStatus: sandboxStopped ? 'stopped' : sandbox.status,
+    status,
+    startedAt: parsed?.startedAt ?? new Date(startedAtMs).toISOString(),
+    totalMs,
+    renderMs: parsed?.renderMs,
+    steps,
+    failedCommand,
+    exitCode,
+    error,
+    video,
+    sandboxStopped,
+  };
+}
+
+export async function stopBloodshotSandbox(): Promise<{ stopped: boolean }> {
+  try {
+    const sandbox = await Sandbox.get({ name: SANDBOX_NAME, resume: false });
+    if (sandbox.status === 'running') {
+      await sandbox.stop();
+    }
+    return { stopped: true };
+  } catch (err) {
+    if (isNotFoundSandboxError(err)) {
+      return { stopped: true };
+    }
+    throw new Error(`Failed stopping sandbox "${SANDBOX_NAME}": ${formatSandboxError(err)}`);
+  }
+}
+
+export async function readBloodshotSandboxVideo(runId: string): Promise<{
+  buffer: Buffer;
+  sizeBytes: number;
+} | null> {
+  if (!/^[a-zA-Z0-9-]+$/.test(runId)) return null;
+
+  let sandbox: Sandbox;
+  try {
+    sandbox = await Sandbox.get({ name: SANDBOX_NAME, resume: false });
+  } catch {
+    return null;
+  }
+
+  const stateRaw = await readSandboxTextSafe(sandbox, STATE_PATH);
+  if (stateRaw) {
+    try {
+      const parsed = JSON.parse(stateRaw) as SandboxStateJson;
+      if (parsed.runId !== runId) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  let buf: Buffer | null = null;
+  try {
+    buf = await sandbox.readFileToBuffer({ path: OUTPUT_MP4_PATH });
+  } catch {
+    return null;
+  }
+
+  if (!buf || buf.byteLength < 8) return null;
+  if (buf.subarray(4, 8).toString('ascii') !== 'ftyp') {
+    return null;
+  }
+
+  return {
+    buffer: buf,
+    sizeBytes: buf.byteLength,
+  };
 }

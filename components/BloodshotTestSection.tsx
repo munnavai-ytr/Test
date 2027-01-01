@@ -13,49 +13,54 @@ import {
 } from 'lucide-react';
 import { formatBytes, formatDurationMs } from '@/lib/format';
 import type {
+  BloodshotPollResponse,
   BloodshotStepKey,
+  BloodshotStepSnapshot,
   BloodshotStepStatus,
-  BloodshotStreamEvent,
   BloodshotVideoMeta,
-} from '@/lib/bloodshot-runner';
+} from '@/lib/bloodshot-types';
 
-interface StepViewState {
-  key: BloodshotStepKey;
-  label: string;
-  status: BloodshotStepStatus;
-  command?: string;
-  timeoutMs?: number;
-  durationMs?: number;
-  exitCode?: number | null;
-  timedOut?: boolean;
-  error?: string;
-  missing?: string[];
-  logs: string;
-}
-
-interface RunSummary {
-  runId: string;
-  ok: boolean;
-  totalMs: number;
-  error?: string;
-  failedCommand?: string;
-  exitCode?: number | null;
-  missing?: string[];
-}
+const POLL_INTERVAL_MS = 1500;
 
 const STEP_ORDER: { key: BloodshotStepKey; label: string }[] = [
-  { key: 'environment', label: '1. Environment check' },
+  { key: 'apt', label: '1. Install ffmpeg & Vulkan packages' },
   { key: 'install', label: '2. Install Bloodshot' },
-  { key: 'run', label: '3. Run Bloodshot' },
-  { key: 'verify', label: '4. Verify MP4 output' },
+  { key: 'version', label: '3. Check bloodshot version' },
+  { key: 'demo', label: '4. Render copper_relay demo' },
 ];
 
-function createInitialSteps(): Record<BloodshotStepKey, StepViewState> {
+function createInitialSteps(): Record<BloodshotStepKey, BloodshotStepSnapshot> {
   return {
-    environment: { key: 'environment', label: '1. Environment check', status: 'pending', logs: '' },
-    install: { key: 'install', label: '2. Install Bloodshot', status: 'pending', logs: '' },
-    run: { key: 'run', label: '3. Run Bloodshot', status: 'pending', logs: '' },
-    verify: { key: 'verify', label: '4. Verify MP4 output', status: 'pending', logs: '' },
+    apt: {
+      key: 'apt',
+      label: '1. Install ffmpeg & Vulkan packages',
+      command:
+        'sudo apt-get update && sudo apt-get install -y ffmpeg libvulkan1 mesa-vulkan-drivers libglu1-mesa libexif12',
+      status: 'pending',
+      logs: '',
+    },
+    install: {
+      key: 'install',
+      label: '2. Install Bloodshot',
+      command:
+        'BLOODSHOT_INSTALL_DIR="/tmp/bloodshot-run/bin" curl -fsSL https://anoma.ly/release/bloodshot/cli/stable/install | sh',
+      status: 'pending',
+      logs: '',
+    },
+    version: {
+      key: 'version',
+      label: '3. Check bloodshot version',
+      command: 'bloodshot version',
+      status: 'pending',
+      logs: '',
+    },
+    demo: {
+      key: 'demo',
+      label: '4. Render copper_relay demo',
+      command: 'bloodshot demo copper_relay -o out.mp4',
+      status: 'pending',
+      logs: '',
+    },
   };
 }
 
@@ -81,17 +86,29 @@ export default function BloodshotTestSection({
   runTrigger,
   onRunningChange,
 }: BloodshotTestSectionProps) {
-  const [steps, setSteps] = useState<Record<BloodshotStepKey, StepViewState>>(createInitialSteps);
+  const [steps, setSteps] = useState<Record<BloodshotStepKey, BloodshotStepSnapshot>>(
+    createInitialSteps
+  );
   const [running, setRunning] = useState(false);
-  const [summary, setSummary] = useState<RunSummary | null>(null);
+  const [snapshot, setSnapshot] = useState<BloodshotPollResponse | null>(null);
   const [video, setVideo] = useState<BloodshotVideoMeta | null>(null);
+  const [videoBlobUrl, setVideoBlobUrl] = useState<string | null>(null);
   const [requestError, setRequestError] = useState<string | null>(null);
-  const [tmpDir, setTmpDir] = useState<string | null>(null);
+  const [sandboxStopped, setSandboxStopped] = useState(false);
 
-  const abortRef = useRef<AbortController | null>(null);
+  const cancelledRef = useRef(false);
   const runningRef = useRef(false);
   const lastTriggerRef = useRef(0);
+  const blobUrlRef = useRef<string | null>(null);
   const logRefs = useRef<Partial<Record<BloodshotStepKey, HTMLPreElement | null>>>({});
+
+  const revokeBlobUrl = useCallback(() => {
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
+    setVideoBlobUrl(null);
+  }, []);
 
   const setRunningState = useCallback(
     (next: boolean) => {
@@ -102,180 +119,179 @@ export default function BloodshotTestSection({
     [onRunningChange]
   );
 
-  const handleStop = useCallback(() => {
-    abortRef.current?.abort();
+  const stopSandboxOnServer = useCallback(async () => {
+    try {
+      const res = await fetch('/api/bloodshot-test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'stop' }),
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        setSandboxStopped(true);
+      }
+    } catch {
+      // ignore cleanup errors
+    }
   }, []);
 
-  const handleEvent = useCallback((event: BloodshotStreamEvent) => {
-    switch (event.type) {
-      case 'run_start': {
-        setTmpDir(event.tmpDir);
-        break;
+  const handleStop = useCallback(() => {
+    cancelledRef.current = true;
+    setRequestError('Stopping sandbox test...');
+    void stopSandboxOnServer().finally(() => {
+      setRequestError('Test stopped and sandbox shutdown requested.');
+      setRunningState(false);
+    });
+  }, [setRunningState, stopSandboxOnServer]);
+
+  const applyPollSnapshot = useCallback((data: BloodshotPollResponse) => {
+    setSnapshot(data);
+    setSteps((prev) => {
+      const next = { ...prev };
+      for (const { key } of STEP_ORDER) {
+        const incoming = data.steps[key];
+        if (!incoming) continue;
+        next[key] = incoming;
       }
-      case 'step_start': {
-        setSteps((prev) => ({
-          ...prev,
-          [event.step]: {
-            ...prev[event.step],
-            status: 'running',
-            command: event.command,
-            timeoutMs: event.timeoutMs,
-            error: undefined,
-            exitCode: undefined,
-            timedOut: false,
-            missing: undefined,
-            durationMs: undefined,
-          },
-        }));
-        break;
-      }
-      case 'step_log': {
-        setSteps((prev) => {
-          const current = prev[event.step];
-          const nextLogs = current.logs + event.text;
-          return {
-            ...prev,
-            [event.step]: {
-              ...current,
-              logs: nextLogs.length > 150_000 ? nextLogs.slice(-150_000) : nextLogs,
-            },
-          };
-        });
-        window.requestAnimationFrame(() => {
-          const el = logRefs.current[event.step];
-          if (el) el.scrollTop = el.scrollHeight;
-        });
-        break;
-      }
-      case 'step_end': {
-        setSteps((prev) => ({
-          ...prev,
-          [event.step]: {
-            ...prev[event.step],
-            status: event.status,
-            durationMs: event.durationMs,
-            command: event.command ?? prev[event.step].command,
-            exitCode: event.exitCode,
-            timedOut: event.timedOut,
-            error: event.error,
-            missing: event.missing,
-          },
-        }));
-        break;
-      }
-      case 'video_ready': {
-        if (event.video.mp4Valid) {
-          setVideo(event.video);
-        }
-        break;
-      }
-      case 'run_end': {
-        setSummary({
-          runId: event.runId,
-          ok: event.ok,
-          totalMs: event.totalMs,
-          error: event.error,
-          failedCommand: event.failedCommand,
-          exitCode: event.exitCode,
-          missing: event.missing,
-        });
-        if (event.video && event.video.mp4Valid) {
-          setVideo(event.video);
-        }
-        break;
-      }
+      return next;
+    });
+
+    if (data.sandboxStopped) {
+      setSandboxStopped(true);
     }
+
+    window.requestAnimationFrame(() => {
+      for (const { key } of STEP_ORDER) {
+        const el = logRefs.current[key];
+        if (el && data.steps[key]?.status === 'running') {
+          el.scrollTop = el.scrollHeight;
+        }
+      }
+    });
   }, []);
 
   const startTest = useCallback(async () => {
     if (runningRef.current) return;
 
+    cancelledRef.current = false;
+    revokeBlobUrl();
     setRunningState(true);
     setSteps(createInitialSteps());
-    setSummary(null);
+    setSnapshot(null);
     setVideo(null);
     setRequestError(null);
-    setTmpDir(null);
-
-    const controller = new AbortController();
-    abortRef.current = controller;
-    let receivedRunEnd = false;
+    setSandboxStopped(false);
 
     try {
-      const response = await fetch('/api/bloodshot-test', {
+      const startRes = await fetch('/api/bloodshot-test', {
         method: 'POST',
-        signal: controller.signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'start' }),
         cache: 'no-store',
       });
 
-      if (!response.ok) {
-        let message = `Server returned HTTP ${response.status}.`;
+      const startText = await startRes.text();
+      let startJson: (BloodshotPollResponse & { error?: string }) | null = null;
+      try {
+        startJson = startText
+          ? (JSON.parse(startText) as BloodshotPollResponse & { error?: string })
+          : null;
+      } catch {
+        startJson = null;
+      }
+
+      if (!startRes.ok || !startJson || !startJson.runId) {
+        const msg =
+          startJson?.error ||
+          startText.trim() ||
+          `Server returned HTTP ${startRes.status} while starting sandbox.`;
+        setRequestError(msg);
+        return;
+      }
+
+      applyPollSnapshot(startJson);
+      const { runId, cmdId } = startJson;
+
+      let finalData: BloodshotPollResponse | null = null;
+
+      while (!cancelledRef.current) {
+        await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+        if (cancelledRef.current) break;
+
+        const query = new URLSearchParams({ runId });
+        if (cmdId) query.set('cmdId', cmdId);
+
+        const pollRes = await fetch(`/api/bloodshot-test?${query.toString()}`, {
+          method: 'GET',
+          cache: 'no-store',
+        });
+
+        const pollText = await pollRes.text();
+        let pollJson: (BloodshotPollResponse & { error?: string }) | null = null;
         try {
-          const data = (await response.json()) as { error?: string };
-          if (data?.error) message = data.error;
+          pollJson = pollText
+            ? (JSON.parse(pollText) as BloodshotPollResponse & { error?: string })
+            : null;
         } catch {
-          // keep HTTP status message
+          pollJson = null;
         }
-        setRequestError(message);
+
+        if (!pollRes.ok || !pollJson || !pollJson.steps) {
+          const msg =
+            pollJson?.error ||
+            pollText.trim() ||
+            `Polling failed with HTTP ${pollRes.status}.`;
+          setRequestError(msg);
+          await stopSandboxOnServer();
+          return;
+        }
+
+        applyPollSnapshot(pollJson);
+
+        if (pollJson.status !== 'running') {
+          finalData = pollJson;
+          break;
+        }
+      }
+
+      if (!finalData || cancelledRef.current) {
         return;
       }
 
-      if (!response.body) {
-        setRequestError('Server did not return a live output stream.');
-        return;
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        let newlineIndex = buffer.indexOf('\n');
-        while (newlineIndex !== -1) {
-          const line = buffer.slice(0, newlineIndex).trim();
-          buffer = buffer.slice(newlineIndex + 1);
-          if (line.length > 0) {
-            try {
-              const event = JSON.parse(line) as BloodshotStreamEvent;
-              if (event.type === 'run_end') receivedRunEnd = true;
-              handleEvent(event);
-            } catch {
-              // ignore malformed line fragments
-            }
+      if (finalData.status === 'complete' && finalData.video?.mp4Valid) {
+        try {
+          const videoRes = await fetch(finalData.video.videoUrl, { cache: 'no-store' });
+          if (!videoRes.ok) {
+            const errText = await videoRes.text().catch(() => '');
+            setRequestError(
+              `Sandbox finished, but failed downloading out.mp4 (HTTP ${videoRes.status}): ${errText}`
+            );
+          } else {
+            const blob = await videoRes.blob();
+            const objUrl = URL.createObjectURL(blob);
+            blobUrlRef.current = objUrl;
+            setVideoBlobUrl(objUrl);
+            setVideo(finalData.video);
           }
-          newlineIndex = buffer.indexOf('\n');
+        } catch (err) {
+          setRequestError(
+            `Failed loading out.mp4 from sandbox: ${err instanceof Error ? err.message : String(err)}`
+          );
+        } finally {
+          await stopSandboxOnServer();
         }
-      }
-
-      const trailing = buffer.trim();
-      if (trailing.length > 0) {
-        try {
-          const event = JSON.parse(trailing) as BloodshotStreamEvent;
-          if (event.type === 'run_end') receivedRunEnd = true;
-          handleEvent(event);
-        } catch {
-          // ignore trailing incomplete JSON
-        }
-      }
-
-      if (!receivedRunEnd && !controller.signal.aborted) {
-        setRequestError('Stream closed unexpectedly before the test completed.');
+      } else if (finalData.status === 'failed') {
+        await stopSandboxOnServer();
       }
     } catch (err) {
-      if (controller.signal.aborted) {
-        setRequestError('Test stopped.');
-      } else {
+      if (!cancelledRef.current) {
         setRequestError(err instanceof Error ? err.message : String(err));
+        await stopSandboxOnServer();
       }
     } finally {
-      abortRef.current = null;
       setRunningState(false);
     }
-  }, [handleEvent, setRunningState]);
+  }, [applyPollSnapshot, revokeBlobUrl, setRunningState, stopSandboxOnServer]);
 
   useEffect(() => {
     if (runTrigger > 0 && runTrigger !== lastTriggerRef.current) {
@@ -289,13 +305,14 @@ export default function BloodshotTestSection({
 
   useEffect(() => {
     return () => {
-      abortRef.current?.abort();
+      cancelledRef.current = true;
+      revokeBlobUrl();
     };
-  }, []);
+  }, [revokeBlobUrl]);
 
   const hasStarted =
     running ||
-    summary !== null ||
+    snapshot !== null ||
     requestError !== null ||
     STEP_ORDER.some((s) => steps[s.key].status !== 'pending');
 
@@ -306,12 +323,11 @@ export default function BloodshotTestSection({
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <h3 className="text-xs font-semibold text-[#F2F3F5]">
-              Bloodshot Runtime Test
+              Bloodshot Sandbox Test
             </h3>
             <p className="mt-1 text-[11px] leading-relaxed text-[#8E95A2]">
-              Runs on this app&apos;s server using the official installer into a temp folder, executes{' '}
-              <code className="font-mono text-[#CBD0DA]">bloodshot version</code> and{' '}
-              <code className="font-mono text-[#CBD0DA]">BLOODSHOT_TRACE=cpu bloodshot demo copper_relay -o out.mp4</code>.
+              Runs in an ephemeral 4-vCPU Vercel Sandbox (<code className="font-mono text-[#CBD0DA]">bloodshot-test</code>, Ubuntu, 10m timeout) using OIDC, installs ffmpeg/Vulkan &amp; Bloodshot, renders{' '}
+              <code className="font-mono text-[#CBD0DA]">out.mp4</code>, then stops the sandbox.
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
@@ -345,19 +361,24 @@ export default function BloodshotTestSection({
             )}
           </div>
         </div>
-        {tmpDir && (
-          <p className="mt-2 truncate border-t border-[#1F242E] pt-2 font-mono text-[10px] text-[#7D8594]">
-            Temp dir: {tmpDir}
-          </p>
+        {snapshot && (
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[#1F242E] pt-2 font-mono text-[10px] text-[#7D8594]">
+            <span>
+              Sandbox: {snapshot.sandboxName} ({sandboxStopped ? 'stopped' : snapshot.sandboxStatus})
+            </span>
+            <span className="tabular-nums">
+              Elapsed: {formatDurationMs(snapshot.totalMs)}
+            </span>
+          </div>
         )}
       </div>
 
-      {/* Request-level error (e.g. 409 already running, network abort) */}
+      {/* Request-level error (e.g. 409 already running, OIDC missing, stop) */}
       {requestError && (
         <div className="rounded-xl border border-rose-500/35 bg-rose-950/25 p-3 text-xs text-rose-200">
           <div className="flex items-center gap-1.5 font-semibold text-rose-300">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-            <span>Test aborted or rejected</span>
+            <span>Sandbox request error</span>
           </div>
           <pre className="mt-1.5 whitespace-pre-wrap break-words font-mono text-[11px]">
             {requestError}
@@ -366,66 +387,58 @@ export default function BloodshotTestSection({
       )}
 
       {/* Failure summary banner */}
-      {summary && !summary.ok && (
+      {snapshot && snapshot.status === 'failed' && (
         <div className="space-y-2 rounded-xl border border-rose-500/35 bg-rose-950/25 p-3 text-xs">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-semibold text-rose-300">
               <XCircle className="h-4 w-4 shrink-0" />
-              <span>Bloodshot Test Failed</span>
+              <span>Bloodshot Sandbox Test Failed</span>
             </div>
             <span className="font-mono text-[11px] text-rose-200/80 tabular-nums">
-              {formatDurationMs(summary.totalMs)}
+              {formatDurationMs(snapshot.totalMs)}
             </span>
           </div>
 
-          {summary.failedCommand && (
+          {snapshot.failedCommand && (
             <div>
               <p className="text-[10px] font-medium uppercase tracking-wide text-rose-300/80">
                 Command
               </p>
               <pre className="mt-0.5 whitespace-pre-wrap break-words rounded-lg bg-[#0B0C0E] px-2 py-1.5 font-mono text-[11px] text-[#F2F3F5]">
-                {summary.failedCommand}
+                {snapshot.failedCommand}
               </pre>
             </div>
           )}
 
-          <div className="flex items-center gap-2 text-[11px] text-rose-200">
-            <span className="text-rose-300/80">Exit code:</span>
-            <span className="font-mono tabular-nums">
-              {summary.exitCode === null || summary.exitCode === undefined
-                ? 'none (timeout / spawn error / aborted)'
-                : summary.exitCode}
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-rose-200">
+            <span>
+              <span className="text-rose-300/80">Exit code: </span>
+              <span className="font-mono tabular-nums">
+                {snapshot.exitCode === null || snapshot.exitCode === undefined
+                  ? 'none'
+                  : snapshot.exitCode}
+              </span>
             </span>
+            {sandboxStopped && (
+              <span className="font-mono text-rose-300/80">Sandbox stopped</span>
+            )}
           </div>
 
-          {summary.missing && summary.missing.length > 0 && (
-            <div>
-              <p className="text-[10px] font-medium uppercase tracking-wide text-amber-300">
-                What is missing
-              </p>
-              <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-amber-200">
-                {summary.missing.map((item, idx) => (
-                  <li key={idx}>{item}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {summary.error && (
+          {snapshot.error && (
             <div>
               <p className="text-[10px] font-medium uppercase tracking-wide text-rose-300/80">
                 Full error
               </p>
               <pre className="mt-0.5 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-rose-500/25 bg-[#0B0C0E] p-2 font-mono text-[11px] leading-relaxed text-rose-200">
-                {summary.error}
+                {snapshot.error}
               </pre>
             </div>
           )}
         </div>
       )}
 
-      {/* Video Player (ONLY when real verified MP4 exists) */}
-      {video && video.mp4Valid && (
+      {/* Video Player (ONLY when real verified MP4 was downloaded from sandbox) */}
+      {video && video.mp4Valid && videoBlobUrl && (
         <div className="space-y-2.5 rounded-xl border border-emerald-500/35 bg-emerald-950/15 p-3">
           <div className="flex items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-1.5 font-semibold text-emerald-300">
@@ -433,22 +446,24 @@ export default function BloodshotTestSection({
               <span>Rendered MP4 Verified</span>
             </div>
             <span className="font-mono text-[11px] text-emerald-200 tabular-nums">
-              {(video.renderMs / 1000).toFixed(2)}s render · {formatBytes(video.sizeBytes)}
+              {formatDurationMs(video.renderMs)} render · {formatBytes(video.sizeBytes)}
             </span>
           </div>
           <video
             key={video.runId}
-            src={video.videoUrl}
+            src={videoBlobUrl}
             controls
+            autoPlay
             playsInline
             preload="metadata"
             className="w-full rounded-lg border border-[#1E222B] bg-black"
           />
-          <div className="flex items-center justify-between text-[11px] text-[#939AA8]">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#939AA8]">
             <span className="font-mono">{video.fileName}</span>
-            {summary && (
+            {snapshot && (
               <span className="font-mono tabular-nums">
-                Total run: {formatDurationMs(summary.totalMs)}
+                Total time: {formatDurationMs(snapshot.totalMs)}
+                {sandboxStopped ? ' · Sandbox stopped' : ''}
               </span>
             )}
           </div>
@@ -462,8 +477,7 @@ export default function BloodshotTestSection({
           const showBody =
             step.status !== 'pending' ||
             step.logs.length > 0 ||
-            Boolean(step.error) ||
-            Boolean(step.missing && step.missing.length > 0);
+            Boolean(step.error);
 
           return (
             <div
@@ -478,9 +492,6 @@ export default function BloodshotTestSection({
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
-                  {step.timedOut && (
-                    <span className="text-rose-400">timeout</span>
-                  )}
                   {step.exitCode !== undefined && step.exitCode !== null && (
                     <span
                       className={
@@ -495,7 +506,9 @@ export default function BloodshotTestSection({
                       ? formatDurationMs(step.durationMs)
                       : step.status === 'running'
                         ? 'running…'
-                        : '—'}
+                        : step.status === 'skipped'
+                          ? 'skipped'
+                          : '—'}
                   </span>
                 </div>
               </div>
@@ -517,19 +530,6 @@ export default function BloodshotTestSection({
                     >
                       {step.logs}
                     </pre>
-                  )}
-
-                  {step.missing && step.missing.length > 0 && (
-                    <div className="rounded-lg border border-amber-500/25 bg-amber-950/20 px-2.5 py-2 text-[11px]">
-                      <p className="font-medium text-amber-300">
-                        {step.status === 'fail' ? 'Missing / Blocking:' : 'Detected Gaps:'}
-                      </p>
-                      <ul className="mt-1 list-disc space-y-0.5 pl-4 text-amber-200/90">
-                        {step.missing.map((item, idx) => (
-                          <li key={idx}>{item}</li>
-                        ))}
-                      </ul>
-                    </div>
                   )}
 
                   {step.error && (

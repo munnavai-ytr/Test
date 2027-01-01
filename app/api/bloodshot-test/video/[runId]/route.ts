@@ -1,35 +1,27 @@
-import fs from 'node:fs';
-import { Readable } from 'node:stream';
 import { NextRequest, NextResponse } from 'next/server';
-import { getStoredBloodshotVideo } from '@/lib/bloodshot-runner';
+import { readBloodshotSandboxVideo } from '@/lib/bloodshot-runner';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 export async function GET(
   req: NextRequest,
   context: { params: Promise<{ runId: string }> }
 ) {
   const { runId } = await context.params;
-  const entry = getStoredBloodshotVideo(runId);
+  if (!runId || !/^[a-zA-Z0-9-]+$/.test(runId)) {
+    return NextResponse.json({ error: 'Invalid runId.' }, { status: 400 });
+  }
 
+  const entry = await readBloodshotSandboxVideo(runId);
   if (!entry) {
     return NextResponse.json(
-      { error: 'Bloodshot test video not found or expired.' },
+      { error: 'Bloodshot test video not found in sandbox or expired.' },
       { status: 404 }
     );
   }
 
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(entry.videoPath);
-  } catch {
-    return NextResponse.json(
-      { error: 'Bloodshot output file is no longer accessible.' },
-      { status: 404 }
-    );
-  }
-
-  const fileSize = stat.size;
+  const fileSize = entry.sizeBytes;
   const rangeHeader = req.headers.get('range');
 
   if (rangeHeader) {
@@ -52,15 +44,12 @@ export async function GET(
         });
       }
 
-      const chunkSize = end - start + 1;
-      const nodeStream = fs.createReadStream(entry.videoPath, { start, end });
-      const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
-
-      return new Response(webStream, {
+      const slice = entry.buffer.subarray(start, end + 1);
+      return new Response(new Uint8Array(slice), {
         status: 206,
         headers: {
           'Content-Type': 'video/mp4',
-          'Content-Length': String(chunkSize),
+          'Content-Length': String(slice.byteLength),
           'Content-Range': `bytes ${start}-${end}/${fileSize}`,
           'Accept-Ranges': 'bytes',
           'Cache-Control': 'no-store',
@@ -69,10 +58,7 @@ export async function GET(
     }
   }
 
-  const nodeStream = fs.createReadStream(entry.videoPath);
-  const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
-
-  return new Response(webStream, {
+  return new Response(new Uint8Array(entry.buffer), {
     status: 200,
     headers: {
       'Content-Type': 'video/mp4',

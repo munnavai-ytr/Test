@@ -1,60 +1,85 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
-  isBloodshotTestRunning,
-  runBloodshotRuntimeTest,
-  type BloodshotStreamEvent,
+  pollBloodshotSandboxTest,
+  startBloodshotSandboxTest,
+  stopBloodshotSandbox,
 } from '@/lib/bloodshot-runner';
 
 export const dynamic = 'force-dynamic';
-export const maxDuration = 300;
+export const maxDuration = 60;
+
+function getStatusCode(err: unknown): number {
+  if (
+    err &&
+    typeof err === 'object' &&
+    'statusCode' in err &&
+    typeof (err as { statusCode?: unknown }).statusCode === 'number'
+  ) {
+    return (err as { statusCode: number }).statusCode;
+  }
+  return 500;
+}
 
 export async function POST(req: NextRequest) {
-  if (isBloodshotTestRunning()) {
-    return NextResponse.json(
-      { error: 'A Bloodshot test is already running. Wait for it to finish.' },
-      { status: 409 }
-    );
+  let action: string | undefined;
+  try {
+    const raw = await req.text();
+    if (raw.trim().length > 0) {
+      const parsed = JSON.parse(raw) as { action?: unknown };
+      if (typeof parsed?.action === 'string') {
+        action = parsed.action;
+      }
+    }
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
   }
 
-  const encoder = new TextEncoder();
+  try {
+    if (action === 'stop') {
+      const result = await stopBloodshotSandbox();
+      return NextResponse.json(result, {
+        status: 200,
+        headers: { 'Cache-Control': 'no-store' },
+      });
+    }
 
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const send = (event: BloodshotStreamEvent) => {
-        try {
-          controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
-        } catch {
-          // Stream may already be closed if client disconnected
-        }
-      };
+    if (action && action !== 'start') {
+      return NextResponse.json({ error: 'Unsupported action.' }, { status: 400 });
+    }
 
-      try {
-        await runBloodshotRuntimeTest(send, req.signal);
-      } catch (err) {
-        send({
-          type: 'run_end',
-          runId: 'error',
-          ok: false,
-          totalMs: 0,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      } finally {
-        try {
-          controller.close();
-        } catch {
-          // ignore
-        }
-      }
-    },
-  });
+    const initial = await startBloodshotSandboxTest();
+    return NextResponse.json(initial, {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  } catch (err) {
+    const status = getStatusCode(err);
+    const message = err instanceof Error ? err.message : String(err);
+    return NextResponse.json({ error: message }, { status });
+  }
+}
 
-  return new Response(stream, {
-    status: 200,
-    headers: {
-      'Content-Type': 'application/x-ndjson; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    },
-  });
+export async function GET(req: NextRequest) {
+  const runId = req.nextUrl.searchParams.get('runId') ?? '';
+  const cmdId = req.nextUrl.searchParams.get('cmdId') ?? undefined;
+
+  if (!runId || !/^[a-zA-Z0-9-]+$/.test(runId)) {
+    return NextResponse.json({ error: 'Missing or invalid runId.' }, { status: 400 });
+  }
+
+  if (cmdId && !/^[a-zA-Z0-9_-]+$/.test(cmdId)) {
+    return NextResponse.json({ error: 'Invalid cmdId.' }, { status: 400 });
+  }
+
+  try {
+    const snapshot = await pollBloodshotSandboxTest({ runId, cmdId });
+    return NextResponse.json(snapshot, {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  } catch (err) {
+    const status = getStatusCode(err);
+    const message = err instanceof Error ? err.message : String(err);
+    return NextResponse.json({ error: message }, { status });
+  }
 }
